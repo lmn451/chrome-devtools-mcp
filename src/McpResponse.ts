@@ -107,6 +107,7 @@ export class McpResponse implements Response {
   #attachedNetworkRequestOptions?: {
     requestFilePath?: string;
     responseFilePath?: string;
+    serviceWorkerId?: string;
   };
   #attachedConsoleMessageId?: number;
   #attachedConsoleMessageServiceWorkerId?: string;
@@ -140,6 +141,7 @@ export class McpResponse implements Response {
     resourceTypes?: ResourceType[];
     includePreservedRequests?: boolean;
     networkRequestIdInDevToolsUI?: number;
+    serviceWorkerId?: string;
   };
   #consoleDataOptions?: {
     include: boolean;
@@ -232,6 +234,7 @@ export class McpResponse implements Response {
       resourceTypes?: ResourceType[];
       includePreservedRequests?: boolean;
       networkRequestIdInDevToolsUI?: number;
+      serviceWorkerId?: string;
     },
   ): void {
     if (!value) {
@@ -251,6 +254,7 @@ export class McpResponse implements Response {
       resourceTypes: options?.resourceTypes,
       includePreservedRequests: options?.includePreservedRequests,
       networkRequestIdInDevToolsUI: options?.networkRequestIdInDevToolsUI,
+      serviceWorkerId: options?.serviceWorkerId,
     };
   }
 
@@ -307,7 +311,11 @@ export class McpResponse implements Response {
 
   attachNetworkRequest(
     reqId: number,
-    options?: {requestFilePath?: string; responseFilePath?: string},
+    options?: {
+      requestFilePath?: string;
+      responseFilePath?: string;
+      serviceWorkerId?: string;
+    },
   ): void {
     this.#attachedNetworkRequestId = reqId;
     this.#attachedNetworkRequestOptions = options;
@@ -565,6 +573,7 @@ export class McpResponse implements Response {
       throw new Error('Response must have a page');
     }
     this.#page.textSnapshot = await TextSnapshot.create(this.#page, {
+      selector: this.#snapshotParams.selector,
       verbose: this.#snapshotParams.verbose,
       devtoolsData: this.#devToolsData,
     });
@@ -586,12 +595,22 @@ export class McpResponse implements Response {
     if (!this.#attachedNetworkRequestId) {
       return undefined;
     }
-    if (!this.#page) {
-      throw new Error(`Response must have an McpPage`);
+    const serviceWorkerId =
+      this.#attachedNetworkRequestOptions?.serviceWorkerId;
+    let request: HTTPRequest;
+    if (serviceWorkerId) {
+      request = context.getServiceWorkerNetworkRequestById(
+        serviceWorkerId,
+        this.#attachedNetworkRequestId,
+      );
+    } else {
+      if (!this.#page) {
+        throw new Error(`Response must have an McpPage`);
+      }
+      request = this.#page.getNetworkRequestById(
+        this.#attachedNetworkRequestId,
+      );
     }
-    const request = this.#page.getNetworkRequestById(
-      this.#attachedNetworkRequestId,
-    );
     return await NetworkFormatter.from(request, {
       requestId: this.#attachedNetworkRequestId,
       requestIdResolver: req => this.getNetworkRequestStableId(req),
@@ -612,7 +631,7 @@ export class McpResponse implements Response {
     }
     const consoleMessageStableId = this.#attachedConsoleMessageId;
     if (this.#attachedConsoleMessageServiceWorkerId) {
-      // Service workers have no DevTools universe, so no stack trace is resolved.
+      // Service workers have no DevTools universe; stacks use raw frames.
       return await ConsoleFormatter.from(
         context.getServiceWorkerConsoleMessageById(
           this.#attachedConsoleMessageServiceWorkerId,
@@ -780,12 +799,19 @@ export class McpResponse implements Response {
     if (!this.#networkRequestsOptions?.include) {
       return undefined;
     }
-    if (!this.#page) {
-      throw new Error(`Response must have an McpPage`);
+    let requests: HTTPRequest[];
+    if (this.#networkRequestsOptions.serviceWorkerId) {
+      requests = context.getServiceWorkerNetworkData(
+        this.#networkRequestsOptions.serviceWorkerId,
+      );
+    } else {
+      if (!this.#page) {
+        throw new Error(`Response must have an McpPage`);
+      }
+      requests = this.#page.getNetworkRequests(
+        this.#networkRequestsOptions.includePreservedRequests,
+      );
     }
-    let requests = this.#page.getNetworkRequests(
-      this.#networkRequestsOptions?.includePreservedRequests,
-    );
 
     // Apply resource type filtering if specified
     if (this.#networkRequestsOptions.resourceTypes?.length) {
@@ -967,7 +993,13 @@ export class McpResponse implements Response {
       traceInsight?: string;
       error?: string;
       lighthouseResult?: object;
-      extensions?: object[];
+      extensions?: Array<{
+        id: string;
+        name: string;
+        version: string;
+        enabled: boolean;
+        path: string;
+      }>;
       thirdPartyDeveloperTools?: object[];
       webmcpTools?: object[];
       message?: string;
@@ -1017,6 +1049,7 @@ export class McpResponse implements Response {
       webauthnAuthenticator?: WebAuthnAuthenticatorState | null;
       errorMessage?: string;
       navigatedToUrl?: string;
+      sameDocument?: boolean;
       geolocation?: {latitude: number; longitude: number};
     } = {};
 
@@ -1060,11 +1093,15 @@ export class McpResponse implements Response {
 
     if (this.#attachedWaitForResult) {
       if (this.#attachedWaitForResult.navigatedToUrl) {
+        const navigatedToUrl = this.#attachedWaitForResult.navigatedToUrl;
+        const sameDocument = this.#attachedWaitForResult.sameDocument ?? false;
         response.push(
-          `Page navigated to ${this.#attachedWaitForResult.navigatedToUrl}.`,
+          sameDocument
+            ? `Page navigated to ${navigatedToUrl} within the same document.`
+            : `Page navigated to ${navigatedToUrl}.`,
         );
-        structuredContent.navigatedToUrl =
-          this.#attachedWaitForResult.navigatedToUrl;
+        structuredContent.navigatedToUrl = navigatedToUrl;
+        structuredContent.sameDocument = sameDocument;
       }
       if (this.#attachedWaitForResult.openedPages) {
         const openedPages = this.#attachedWaitForResult.openedPages;
@@ -1479,9 +1516,7 @@ Call ${handleDialog(this.#config.resolved).name} to handle it before continuing.
         const firstItem = nodes.items[0];
         if (firstItem) {
           if (isNodeLike(firstItem)) {
-            items = items
-              .filter(isNodeLike)
-              .sort((a, b) => b.retainedSize - a.retainedSize);
+            items = items.filter(isNodeLike);
           } else if (isEdgeLike(firstItem)) {
             items = items.filter(isEdgeLike);
           }
@@ -1609,13 +1644,17 @@ Call ${handleDialog(this.#config.resolved).name} to handle it before continuing.
         structuredContent.pagination = paginationData.pagination;
         response.push(...paginationData.info);
 
-        const formatted = HeapSnapshotFormatter.formatDuplicateStrings(
+        const groups = HeapSnapshotFormatter.summarizeDuplicateStrings(
           paginationData.items,
+          formatOptions.maxNodeIds,
+        );
+        const formatted = HeapSnapshotFormatter.formatDuplicateStrings(
+          groups,
           formatOptions,
         );
         response.push(formatted);
 
-        structuredContent.heapSnapshotDuplicateStrings = paginationData.items;
+        structuredContent.heapSnapshotDuplicateStrings = groups;
       }
       const objectInfo = this.#heapSnapshotOptions.objectInfo;
       if (objectInfo) {
@@ -1679,13 +1718,19 @@ Call ${handleDialog(this.#config.resolved).name} to handle it before continuing.
     }
 
     if (data.extensions) {
-      const extensionArray = Array.from(data.extensions.values());
-      structuredContent.extensions = extensionArray;
+      const extensions = Array.from(data.extensions.values(), extension => ({
+        id: extension.id,
+        name: extension.name,
+        version: extension.version,
+        enabled: extension.enabled,
+        path: extension.path,
+      }));
+      structuredContent.extensions = extensions;
       response.push('## Extensions');
-      if (extensionArray.length === 0) {
+      if (extensions.length === 0) {
         response.push('No unpacked extensions found.');
       } else {
-        const extensionsMessage = extensionArray
+        const extensionsMessage = extensions
           .map(extension => {
             return `id=${extension.id} "${extension.name}" v${extension.version} ${extension.enabled ? 'Enabled' : 'Disabled'}`;
           })

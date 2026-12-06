@@ -22,9 +22,11 @@ import {
 import {
   buildCommand,
   getCommandArgSpec,
+  registerCommandArgs,
   shieldLiteralArgs,
 } from '../src/config/cli-commands.js';
 import {commands} from '../src/config/cli-options.js';
+import {yargs} from '../src/third_party/cli.js';
 import {computeFlagUsage} from '../src/telemetry/flagUtils.js';
 import {puppeteerOptions} from '../src/config/puppeteer-options.js';
 
@@ -97,6 +99,11 @@ describe('cli args parsing', () => {
     assert.strictEqual(args.isolated, true);
     assert.strictEqual(args.memoryDebugging, true);
     assert.strictEqual(args.categoryExtensions, true);
+    assert.strictEqual(args.categoryNetworkMocks, true);
+    assert.strictEqual(args.categoryPwa, undefined);
+    assert.strictEqual(args.categoryWebauthn, true);
+    assert.strictEqual(args.categoryExperimentalWebmcp, true);
+    assert.strictEqual(args.categoryExperimentalThirdParty, true);
     assert.strictEqual(args.experimentalStructuredContent, true);
     assert.strictEqual(args.viaCli, true);
   });
@@ -1023,6 +1030,259 @@ describe('cli args parsing', () => {
     assert.match(help, /--browserUrl http:\/\/127\.0\.0\.1:9222/);
   });
 
+  describe('help script name', () => {
+    const scriptNames = [
+      'chrome-devtools-mcp',
+      'npx chrome-devtools-mcp',
+      'npx chrome-devtools-mcp@latest',
+    ];
+
+    async function getHelp(
+      argv: string[],
+      options?: {
+        env?: NodeJS.ProcessEnv;
+        cwd?: string;
+        cwdError?: Error;
+        platform?: NodeJS.Platform;
+      },
+    ): Promise<string> {
+      const locator = new ConfigLocator();
+      sinon.stub(locator, 'locate').returns(undefined);
+      sinon.stub(process, 'platform').value(options?.platform ?? 'linux');
+      const cwdStub = sinon.stub(process, 'cwd');
+      if (options?.cwdError) {
+        cwdStub.throws(options.cwdError);
+      } else {
+        cwdStub.returns(options?.cwd ?? '/workspace');
+      }
+      const parser = new ConfigParser(
+        '0.0.0',
+        argv,
+        options?.env ?? {},
+        false,
+        locator,
+      );
+      return await parser.buildCliParser().getHelp();
+    }
+
+    function assertScriptName(help: string, expected: string): void {
+      for (const name of scriptNames) {
+        const pattern = new RegExp(`^\\s+${name} --slim\\s`, 'm');
+        if (name === expected) {
+          assert.match(help, pattern);
+        } else {
+          assert.doesNotMatch(help, pattern);
+        }
+      }
+    }
+
+    const defaultCases: Array<{
+      label: string;
+      argv: string[];
+      cwd?: string;
+      cwdError?: Error;
+      platform?: NodeJS.Platform;
+    }> = [
+      {
+        label: 'direct binary invocation',
+        argv: ['node', '/usr/local/bin/chrome-devtools-mcp'],
+      },
+      {
+        label: 'custom Node runtime and .js entrypoint',
+        argv: ['/opt/runtime/custom_node', '/opt/pkg/chrome-devtools-mcp.js'],
+      },
+      {
+        label: 'short argv without script path',
+        argv: ['node'],
+      },
+      {
+        label: 'node_modules in another directory',
+        argv: ['node', '/other/node_modules/.bin/chrome-devtools-mcp'],
+        cwd: '/project',
+      },
+      {
+        label: 'sibling node_modules_other directory',
+        argv: ['node', '/project/node_modules_other/.bin/chrome-devtools-mcp'],
+        cwd: '/project',
+      },
+      {
+        label: 'nested private node_modules dependency',
+        argv: [
+          'node',
+          path.posix.join(
+            '/project',
+            'node_modules',
+            'other-pkg',
+            'node_modules',
+            '.bin',
+            'chrome-devtools-mcp',
+          ),
+        ],
+        cwd: '/project',
+      },
+      {
+        label: 'Windows global npm install',
+        argv: [
+          'C:\\Program Files\\nodejs\\node.exe',
+          path.win32.join(
+            'C:\\Users\\user\\AppData\\Roaming\\npm',
+            'node_modules',
+            'chrome-devtools-mcp',
+            'out',
+            'Default',
+            'gen',
+            'src',
+            'bin',
+            'chrome-devtools-mcp.js',
+          ),
+        ],
+        cwd: 'C:\\Users\\user\\project',
+        platform: 'win32',
+      },
+      {
+        label: 'different Windows drive',
+        argv: [
+          'C:\\Program Files\\nodejs\\node.exe',
+          path.win32.join(
+            'C:\\project',
+            'node_modules',
+            'chrome-devtools-mcp',
+            'out',
+            'Default',
+            'gen',
+            'src',
+            'bin',
+            'chrome-devtools-mcp.js',
+          ),
+        ],
+        cwd: 'D:\\project',
+        platform: 'win32',
+      },
+      {
+        label: 'process.cwd throwing ENOENT',
+        argv: ['node', '/project/node_modules/.bin/chrome-devtools-mcp'],
+        cwdError: new Error('ENOENT'),
+      },
+    ];
+
+    for (const {label, argv, cwd, cwdError, platform} of defaultCases) {
+      it(`uses chrome-devtools-mcp for ${label}`, async () => {
+        const help = await getHelp(argv, {cwd, cwdError, platform});
+        assertScriptName(help, 'chrome-devtools-mcp');
+      });
+    }
+
+    const localCases: Array<{
+      label: string;
+      argv: string[];
+      cwd: string;
+      platform?: NodeJS.Platform;
+    }> = [
+      {
+        label: 'POSIX local .bin at cwd',
+        argv: ['node', '/project/node_modules/.bin/chrome-devtools-mcp'],
+        cwd: '/project',
+      },
+      {
+        label: 'POSIX local .bin in ancestor dir',
+        argv: ['node', '/project/node_modules/.bin/chrome-devtools-mcp'],
+        cwd: '/project/packages/app',
+      },
+      {
+        label: 'POSIX local package path',
+        argv: [
+          'node',
+          path.posix.join(
+            '/project',
+            'node_modules',
+            'chrome-devtools-mcp',
+            'out',
+            'Default',
+            'gen',
+            'src',
+            'bin',
+            'chrome-devtools-mcp.js',
+          ),
+        ],
+        cwd: '/project/sub',
+      },
+      {
+        label: 'POSIX relative node_modules path',
+        argv: ['node', './node_modules/.bin/chrome-devtools-mcp'],
+        cwd: '/project',
+      },
+      {
+        label: 'Windows local install with mixed drive casing',
+        argv: [
+          'C:\\Program Files\\nodejs\\node.exe',
+          path.win32.join(
+            'C:\\Users\\user\\Project',
+            'node_modules',
+            'chrome-devtools-mcp',
+            'out',
+            'Default',
+            'gen',
+            'src',
+            'bin',
+            'chrome-devtools-mcp.js',
+          ),
+        ],
+        cwd: 'c:\\Users\\user\\Project\\sub',
+        platform: 'win32',
+      },
+    ];
+
+    for (const {label, argv, cwd, platform} of localCases) {
+      it(`uses npx chrome-devtools-mcp for ${label}`, async () => {
+        const help = await getHelp(argv, {cwd, platform});
+        assertScriptName(help, 'npx chrome-devtools-mcp');
+      });
+    }
+
+    const npxCases: Array<{
+      label: string;
+      argv: string[];
+      cwd?: string;
+      platform?: NodeJS.Platform;
+    }> = [
+      {
+        label: 'POSIX _npx cache path even when cwd is inside _npx',
+        argv: [
+          '/usr/bin/node',
+          '/home/user/.npm/_npx/1234/node_modules/.bin/chrome-devtools-mcp',
+        ],
+        cwd: '/home/user/.npm/_npx/1234',
+      },
+      {
+        label: 'Windows _npx cache path',
+        argv: [
+          'C:\\Program Files\\nodejs\\node.exe',
+          path.win32.join(
+            'C:\\Users\\user\\AppData\\Local\\npm-cache',
+            '_npx',
+            '1234',
+            'node_modules',
+            'chrome-devtools-mcp',
+            'out',
+            'Default',
+            'gen',
+            'src',
+            'bin',
+            'chrome-devtools-mcp.js',
+          ),
+        ],
+        platform: 'win32',
+      },
+    ];
+
+    for (const {label, argv, cwd, platform} of npxCases) {
+      it(`uses npx chrome-devtools-mcp@latest for ${label}`, async () => {
+        const help = await getHelp(argv, {cwd, platform});
+        assertScriptName(help, 'npx chrome-devtools-mcp@latest');
+      });
+    }
+  });
+
   it('clears default values and populates defaultDescription in getCliOptions', () => {
     const cliOptions = getCliOptions();
 
@@ -1051,8 +1311,24 @@ describe('cli args parsing', () => {
     );
     assert.strictEqual(
       cliOptions.categoryExtensions?.defaultDescription,
-      'true unless autoConnect, browserUrl or wsEndpoint is set',
+      'true',
     );
+    assert.strictEqual(
+      cliOptions.categoryNetworkMocks?.defaultDescription,
+      'true',
+    );
+    assert.strictEqual(cliOptions.categoryPwa?.defaultDescription, undefined);
+    assert.strictEqual(cliOptions.categoryWebauthn?.defaultDescription, 'true');
+    assert.strictEqual(
+      cliOptions.categoryExperimentalWebmcp?.defaultDescription,
+      'true',
+    );
+    assert.strictEqual(
+      cliOptions.categoryExperimentalThirdParty?.defaultDescription,
+      'true',
+    );
+    assert.strictEqual(mcpOptions.idleTimeout.hidden, undefined);
+    assert.strictEqual(cliOptions.idleTimeout?.hidden, undefined);
   });
 
   describe('mutual exclusivity', () => {
@@ -1336,12 +1612,27 @@ describe('cli args parsing', () => {
       ['--wsEndpoint', 'ws://localhost:9222'],
       ['--auto-connect'],
     ]) {
-      it(`allows viaCli with ${connectArgs[0]} without enabling extensions`, async () => {
+      it(`allows viaCli with ${connectArgs[0]} and enables all categories except PWA`, async () => {
         const args = parseConfig(['--viaCli', ...connectArgs]);
-        assert.strictEqual(args.categoryExtensions, undefined);
+        assert.strictEqual(args.categoryExtensions, true);
+        assert.strictEqual(args.categoryPwa, undefined);
+        assert.strictEqual(args.categoryNetworkMocks, true);
+        assert.strictEqual(args.categoryWebauthn, true);
+        assert.strictEqual(args.categoryExperimentalWebmcp, true);
+        assert.strictEqual(args.categoryExperimentalThirdParty, true);
         assert.strictEqual(args.isolated, false);
       });
     }
+
+    it('lets explicit category flags disable categories in viaCli', async () => {
+      const args = parseConfig([
+        '--viaCli',
+        '--no-category-network-mocks',
+        '--categoryWebauthn=false',
+      ]);
+      assert.strictEqual(args.categoryNetworkMocks, false);
+      assert.strictEqual(args.categoryWebauthn, false);
+    });
 
     it('allows explicit categoryExtensions with browserUrl in viaCli', async () => {
       const args = parseConfig([
@@ -1367,6 +1658,11 @@ describe('cli command strings', () => {
   const required = {description: '', required: true, positional: true};
   const dummyArgsVariadic = {
     arg1: {name: 'arg1', type: 'string', ...required},
+    arrArg: {name: 'arrArg', type: 'array', minItems: 1, ...required},
+  };
+
+  const dummyArgsVariadicAllowEmpty = {
+    arg1: {name: 'arg1', type: 'string', ...required},
     arrArg: {name: 'arrArg', type: 'array', ...required},
   };
 
@@ -1386,9 +1682,14 @@ describe('cli command strings', () => {
     },
   };
 
-  it('renders a required array arg as a variadic positional', () => {
+  it('renders a required array arg with minItems > 0 as a required variadic positional', () => {
     const {command} = buildCommand('dummy_cmd', dummyArgsVariadic);
     assert.strictEqual(command, 'dummy_cmd <arg1> <arrArg..>');
+  });
+
+  it('renders a required array arg without minItems as an optional variadic positional', () => {
+    const {command} = buildCommand('dummy_cmd', dummyArgsVariadicAllowEmpty);
+    assert.strictEqual(command, 'dummy_cmd <arg1> [arrArg..]');
   });
 
   it('renders required non-array args as plain positionals', () => {
@@ -1424,7 +1725,7 @@ describe('cli command strings', () => {
       );
 
       // yargs only allows a variadic positional as the last one.
-      const variadic = command.indexOf('..>');
+      const variadic = command.search(/\.\.[>\]]/);
       assert.ok(
         variadic === -1 || variadic === command.length - 3,
         `${name}: a variadic positional must be last`,
@@ -1433,9 +1734,11 @@ describe('cli command strings', () => {
       // A required array arg the daemon receives as a string fails validation.
       for (const [argName, arg] of Object.entries(args)) {
         if (arg.required && arg.type === 'array') {
+          const expected =
+            (arg.minItems ?? 0) > 0 ? `<${argName}..>` : `[${argName}..]`;
           assert.ok(
-            command.includes(`<${argName}..>`),
-            `${name}: required array arg ${argName} must be variadic`,
+            command.includes(expected),
+            `${name}: required array arg ${argName} must be variadic (${expected})`,
           );
         }
       }
@@ -1443,9 +1746,137 @@ describe('cli command strings', () => {
   });
 });
 
+describe('cli command parsing', () => {
+  const mockCommands: typeof commands = {
+    allow_empty_array: {
+      description: 'Command whose required array arg allows empty arrays',
+      category: 'Test',
+      args: {
+        id: {
+          name: 'id',
+          type: 'number',
+          description: '',
+          required: true,
+          positional: true,
+        },
+        items: {
+          name: 'items',
+          type: 'array',
+          description: '',
+          required: true,
+          positional: true,
+        },
+      },
+    },
+    require_non_empty_array: {
+      description:
+        'Command whose required array arg requires at least one item',
+      category: 'Test',
+      args: {
+        id: {
+          name: 'id',
+          type: 'number',
+          description: '',
+          required: true,
+          positional: true,
+        },
+        items: {
+          name: 'items',
+          type: 'array',
+          description: '',
+          required: true,
+          positional: true,
+          minItems: 1,
+        },
+      },
+    },
+  };
+
+  function parseToolCommand(rawArgs: string[]): Record<string, unknown> {
+    const {argv: cliArgs, restore} = shieldLiteralArgs(rawArgs, commandName => {
+      const commandDef = mockCommands[commandName];
+      return commandDef ? getCommandArgSpec(commandDef.args) : undefined;
+    });
+
+    let parsedArgs: Record<string, unknown> | undefined;
+    const parser = yargs(cliArgs)
+      .locale('en')
+      .exitProcess(false)
+      .strict()
+      .fail((msg, err) => {
+        throw err ?? new Error(msg);
+      });
+
+    for (const [commandName, commandDef] of Object.entries(mockCommands)) {
+      const {command, usage} = buildCommand(commandName, commandDef.args);
+      parser.command(
+        command,
+        commandDef.description,
+        y => {
+          y.usage(usage);
+          y.option('output-format', {
+            choices: ['md', 'json'],
+            default: 'md',
+          });
+          registerCommandArgs(y, commandDef.args);
+        },
+        argv => {
+          const commandArgs: Record<string, unknown> = {};
+          for (const argName of Object.keys(commandDef.args)) {
+            if (argName in argv) {
+              commandArgs[argName] = restore(argv[argName]);
+            }
+          }
+          parsedArgs = commandArgs;
+        },
+      );
+    }
+
+    parser.parse();
+    assert.ok(parsedArgs, `Command did not match: ${rawArgs.join(' ')}`);
+    return parsedArgs;
+  }
+
+  it('parses an omitted variadic array arg without minItems as an empty array', () => {
+    assert.deepStrictEqual(parseToolCommand(['allow_empty_array', '2']), {
+      id: 2,
+      items: [],
+    });
+  });
+
+  it('parses an omitted variadic array arg as empty when followed by flags', () => {
+    assert.deepStrictEqual(
+      parseToolCommand(['allow_empty_array', '2', '--output-format', 'json']),
+      {
+        id: 2,
+        items: [],
+      },
+    );
+  });
+
+  it('parses multiple items for an optional variadic array arg', () => {
+    assert.deepStrictEqual(
+      parseToolCommand(['allow_empty_array', '2', 'first', 'second']),
+      {
+        id: 2,
+        items: ['first', 'second'],
+      },
+    );
+  });
+
+  it('rejects an omitted variadic array arg when minItems > 0', () => {
+    assert.throws(
+      () => parseToolCommand(['require_non_empty_array', '2']),
+      /Not enough non-option arguments/,
+    );
+  });
+});
+
 describe('cli literal args', () => {
   const getSpec = (name: string) =>
-    name in commands ? getCommandArgSpec(commands[name].args) : undefined;
+    Object.hasOwn(commands, name)
+      ? getCommandArgSpec(commands[name].args)
+      : undefined;
 
   function shield(argv: string[]) {
     const {argv: shielded, restore} = shieldLiteralArgs(argv, getSpec);
@@ -1608,9 +2039,76 @@ describe('cli literal args', () => {
     assert.deepStrictEqual(shield(input).shielded, input);
   });
 
+  it('does not treat a tool-named option value after a non-tool command as a tool command', () => {
+    const input = [
+      '--sessionId',
+      'abc',
+      'start',
+      '--workspace',
+      'click',
+      '--no-javascript-evaluation',
+    ];
+    assert.deepStrictEqual(shield(input).shielded, input);
+  });
+
+  it('does not shield a lone hyphen for non-tool commands', () => {
+    const input = ['start', '--userDataDir', '-'];
+    assert.deepStrictEqual(shield(input).shielded, input);
+  });
+
+  it('does not shield tokens after -- for non-tool or missing commands', () => {
+    for (const input of [
+      ['start', '--', '--workspace', 'foo'],
+      ['--', 'start'],
+      ['--', 'click', '--no-javascript-evaluation'],
+    ]) {
+      assert.deepStrictEqual(shield(input).shielded, input, input.join(' '));
+    }
+  });
+
+  it('stops scanning when a leading lone hyphen precedes a tool name', () => {
+    const input = ['-', 'click', '--no-javascript-evaluation'];
+    assert.deepStrictEqual(shield(input).shielded, input);
+  });
+
+  it('does not shield when non-global or malformed flags precede a tool name', () => {
+    for (const input of [
+      ['--workspace', 'click', '--no-javascript-evaluation', 'start'],
+      ['--unknown', 'click', '--bar'],
+      ['--sessionId', '-abc', 'click', '1', '--weird'],
+      ['--sessionId', '-', 'click', '1', '--weird'],
+      ['--sessionId', '--', 'click', '1', '--weird'],
+      ['-sessionId', 'abc', 'click', '1', '--weird'],
+    ]) {
+      assert.deepStrictEqual(shield(input).shielded, input, input.join(' '));
+    }
+  });
+
+  it('handles negated global options and negative-number global values before a tool command', () => {
+    for (const input of [
+      ['--no-sessionId', 'click', '1', '--weird'],
+      ['--no-help', 'click', '1', '--weird'],
+      ['--sessionId', '-5', 'click', '1', '--weird'],
+    ]) {
+      const {restored, literalIndexes} = shield(input);
+      assert.deepStrictEqual(
+        literalIndexes,
+        [input.length - 1],
+        input.join(' '),
+      );
+      assert.deepStrictEqual(restored, input);
+    }
+    // `--no-help` does not consume `true`, so `true` is the command token (not a tool).
+    const negatedBoolWithValue = ['--no-help', 'true', 'click', '1', '--weird'];
+    assert.deepStrictEqual(
+      shield(negatedBoolWithValue).shielded,
+      negatedBoolWithValue,
+    );
+  });
+
   it('restores values nested in arrays and leaves other values alone', () => {
     const {argv, restore} = shieldLiteralArgs(
-      ['cmd', '--', '-a', '-b'],
+      ['fill', '--', '-a', '-b'],
       getSpec,
     );
     assert.deepStrictEqual(restore([argv[1], argv[2], 'x']), ['-a', '-b', 'x']);

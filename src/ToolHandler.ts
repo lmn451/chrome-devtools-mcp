@@ -9,8 +9,7 @@ import type {ReadonlyServerConfig} from './config/ServerConfig.js';
 import type {McpContext} from './McpContext.js';
 import {runWithResourceLoader} from './devtools/DevtoolsUtils.js';
 import type {McpPage} from './McpPage.js';
-import {McpResponse, type DataFormat} from './McpResponse.js';
-import {SlimMcpResponse} from './SlimMcpResponse.js';
+import type {McpResponse, DataFormat} from './McpResponse.js';
 import {ClearcutLogger} from './telemetry/ClearcutLogger.js';
 import {
   DisposableStack,
@@ -42,6 +41,7 @@ import {
 } from './utils/PerformanceTraceRegistry.js';
 import {logger} from './utils/logger.js';
 import {raceWithSignal} from './utils/raceWithSignal.js';
+import {raceWithTimeout} from './utils/raceWithTimeout.js';
 import type {TaskQueue} from './utils/TaskRunner.js';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
@@ -63,6 +63,29 @@ import {isLocalBrowserEndpoint} from './utils/url.js';
 export const TOOL_CALL_TIMEOUT_MS = 60_000;
 
 class ToolCallTimeoutError extends Error {}
+
+type ResponseFactory = (
+  slim: boolean,
+  config: ReadonlyServerConfig,
+) => McpResponse;
+
+let responseFactory: Promise<ResponseFactory> | undefined;
+
+/**
+ * Loads the response classes on first use, because they import the browser
+ * bundle through the formatters.
+ */
+function loadResponseFactory(): Promise<ResponseFactory> {
+  responseFactory ??= Promise.all([
+    import('./McpResponse.js'),
+    import('./SlimMcpResponse.js'),
+  ]).then(([mcpResponseModule, slimMcpResponseModule]) => (slim, config) => {
+    return slim
+      ? new slimMcpResponseModule.SlimMcpResponse(config)
+      : new mcpResponseModule.McpResponse(config);
+  });
+  return responseFactory;
+}
 
 function buildDisabledMessage(
   toolName: string,
@@ -341,35 +364,13 @@ export class ToolHandler {
   }
 
   /**
-   * Races a promise against TOOL_CALL_TIMEOUT_MS and signal abort, calling
-   * onTimeout() only if the timer wins, never on abort.
-   * The loser of the race is left running — there is no way to
-   * cancel a pending connect/launch — but since nothing is left awaiting it,
-   * it cannot block subsequent tool calls.
+   * The timeout error `#runBrowserTool` reports when the browser connection
+   * deadline wins. Kept on the instance because the message names the tool.
    */
-  async #raceWithTimeout<T>(
-    promise: Promise<T>,
-    onTimeout: () => void,
-    signal: AbortSignal,
-  ): Promise<T> {
-    const timeoutError = new ToolCallTimeoutError(
+  #connectionTimeoutError(): ToolCallTimeoutError {
+    return new ToolCallTimeoutError(
       `Tool "${this.#tool.name}" timed out after ${TOOL_CALL_TIMEOUT_MS}ms waiting for the browser connection to be established. The connection attempt will be retried automatically on the next tool call.`,
     );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(timeoutError), TOOL_CALL_TIMEOUT_MS);
-      timer.unref?.();
-    });
-    try {
-      return await raceWithSignal(Promise.race([promise, timeout]), signal);
-    } catch (err) {
-      if (err === timeoutError) {
-        onTimeout();
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   #dataFormat(serverArgs: ParsedArguments): DataFormat {
@@ -395,7 +396,7 @@ export class ToolHandler {
     try {
       await validateToolFiles(tool, params, context, true);
       signal.throwIfAborted();
-      await tool.handler({params}, response, context);
+      await tool.handler({params, signal}, response, context);
     } catch (err) {
       signal.throwIfAborted();
       response.setError(toError(err));
@@ -424,11 +425,12 @@ export class ToolHandler {
     // discard that attempt if it succeeds later instead of handing it to a
     // subsequent caller — see BrowserManager#abandonPendingAttempt()'s doc
     // comment for the full mechanism.
-    const browser = await this.#raceWithTimeout(
-      context.ensureBrowser(),
-      () => this.abandonPendingBrowserAttemptOnTimeout(),
+    const browser = await raceWithTimeout(context.ensureBrowser(), {
+      timeoutMs: TOOL_CALL_TIMEOUT_MS,
+      createError: () => this.#connectionTimeoutError(),
       signal,
-    );
+      onTimeout: () => this.abandonPendingBrowserAttemptOnTimeout(),
+    });
     logger?.(`${tool.name} browser: resolved`);
     if (context.consumeReconnectNotice()) {
       response.setReconnectNotice();
@@ -454,15 +456,18 @@ export class ToolHandler {
         if (tool.blockedByDialog) {
           pageForTool.throwIfDialogOpen();
         }
-        const runPageTool = async (): Promise<void> =>
+        const runPageTool = async (): Promise<void> => {
+          signal.throwIfAborted();
           await tool.handler(
             {
               params,
               page: pageForTool,
+              signal,
             },
             response,
             context,
           );
+        };
         if (shouldSerializePageMutation(tool) && pageForTool) {
           const pptrPage = pageForTool.pptrPage;
           await withPerformanceTracePageLock(pptrPage, async () => {
@@ -483,6 +488,7 @@ export class ToolHandler {
         await tool.handler(
           {
             params,
+            signal,
           },
           response,
           context,
@@ -505,8 +511,8 @@ export class ToolHandler {
   /**
    * The queue the call runs on. `'none'` tools run outside the runner.
    * `'page'` tools run on the queue of the page named by `rawArgs.pageId`
-   * when page id routing applies; every other call runs on the context
-   * queue.
+   * when page id routing applies and the page exists; every other call runs
+   * on the context queue.
    */
   #queueFor(
     context: McpContext,
@@ -539,6 +545,8 @@ export class ToolHandler {
     const signal = options?.signal ?? new AbortController().signal;
     signal.throwIfAborted();
     const context = await raceWithSignal(this.getContext(), signal);
+    // Loaded before the call takes its queue, so waiting never holds a queue.
+    const createResponse = await raceWithSignal(loadResponseFactory(), signal);
     let queueGuard: Disposable | undefined;
     try {
       queueGuard = await this.#queueFor(context, rawArgs)?.scheduleTask(signal);
@@ -574,9 +582,7 @@ export class ToolHandler {
     let pageUrl: string | undefined;
     try {
       logger?.(`${tool.name} request: ${JSON.stringify(params, null, '  ')}`);
-      const response = isSlimTool(tool)
-        ? new SlimMcpResponse(this.#config)
-        : new McpResponse(this.#config);
+      const response = createResponse(isSlimTool(tool), this.#config);
       // The execution owns the queue even when its caller stops waiting.
       const execution = runWithResourceLoader(
         (url: string) => context.loadResource(url),
@@ -614,8 +620,9 @@ export class ToolHandler {
       };
       if (response.error) {
         result.isError = true;
+      } else {
+        success = true;
       }
-      success = true;
       if (this.#config.resolved.experimentalStructuredContent) {
         result.structuredContent = structuredContent as Record<string, unknown>;
       }

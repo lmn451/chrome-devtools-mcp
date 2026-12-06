@@ -17,7 +17,7 @@ import {ConsoleFormatter} from '../src/formatters/ConsoleFormatter.js';
 import type {McpContext} from '../src/McpContext.js';
 import {McpResponse} from '../src/McpResponse.js';
 import {TextSnapshot} from '../src/TextSnapshot.js';
-import {DevTools, type Extension} from '../src/third_party/browser.js';
+import {DevTools} from '../src/third_party/browser.js';
 import type {TextSnapshotNode} from '../src/types.js';
 import {parseByteSizeRange} from '../src/utils/bytes.js';
 import {
@@ -49,6 +49,7 @@ import {
   createMockContextAnalysisResult,
   createMockDetailedClassDiff,
   createMockDiffObject,
+  createMockExtension,
   createMockHeapSnapshotDiff,
   createMockHeapSnapshotEdge,
   createMockHeapSnapshotNode,
@@ -165,6 +166,46 @@ describe('McpResponse', () => {
           selected: false,
         },
       ],
+    });
+  });
+
+  it('reports a same-document navigation by the attached action', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    response.attachWaitForResult({
+      navigatedToUrl: 'https://example.com/#top',
+      sameDocument: true,
+    });
+
+    const result = await response.handle(createMockMcpContext());
+
+    assert.ok(
+      getTextContent(result.content[0]).includes(
+        'Page navigated to https://example.com/#top within the same document.',
+      ),
+    );
+    assert.deepStrictEqual(result.structuredContent, {
+      navigatedToUrl: 'https://example.com/#top',
+      sameDocument: true,
+    });
+  });
+
+  it('reports a page load by the attached action', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    response.attachWaitForResult({
+      navigatedToUrl: 'https://example.com/next',
+      sameDocument: false,
+    });
+
+    const result = await response.handle(createMockMcpContext());
+
+    assert.ok(
+      getTextContent(result.content[0]).includes(
+        'Page navigated to https://example.com/next.',
+      ),
+    );
+    assert.deepStrictEqual(result.structuredContent, {
+      navigatedToUrl: 'https://example.com/next',
+      sameDocument: false,
     });
   });
 
@@ -293,6 +334,21 @@ describe('McpResponse', () => {
     });
     const content = await readFile(filePath, 'utf-8');
     t.assert.snapshot(stabilizeResponseOutput(content));
+  });
+
+  it('forwards the snapshot selector and verbosity to TextSnapshot.create', async () => {
+    const page = createMockMcpPage();
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.includeSnapshot({selector: '#component', verbose: true});
+    const error = new Error('snapshot failed');
+    const create = sinon.stub(TextSnapshot, 'create').rejects(error);
+    await assert.rejects(response.handle(createMockMcpContext()), error);
+    sinon.assert.calledOnceWithExactly(create, page, {
+      selector: '#component',
+      verbose: true,
+      devtoolsData: undefined,
+    });
   });
 
   it('preserves mapping ids across multiple snapshots', async () => {
@@ -921,6 +977,51 @@ describe('McpResponse', () => {
     );
   });
 
+  it('reads an attached network request from the service worker when serviceWorkerId is set', async () => {
+    const page = createMockMcpPage();
+    const context = createMockMcpContext({selectedPage: page});
+    context.getServiceWorkerNetworkRequestById.returns(
+      getMockRequest({url: 'https://sw.example/data.json', stableId: 3}),
+    );
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.attachNetworkRequest(3, {serviceWorkerId: 'sw-1'});
+
+    const {content} = await response.handle(context);
+
+    sinon.assert.calledOnceWithExactly(
+      context.getServiceWorkerNetworkRequestById,
+      'sw-1',
+      3,
+    );
+    sinon.assert.notCalled(page.getNetworkRequestById);
+    assert.ok(
+      getTextContent(content[0]).includes('https://sw.example/data.json'),
+    );
+  });
+
+  it('lists network requests from the service worker when serviceWorkerId is set', async () => {
+    const page = createMockMcpPage();
+    const context = createMockMcpContext({selectedPage: page});
+    context.getServiceWorkerNetworkData.returns([
+      getMockRequest({url: 'https://sw.example/data.json', stableId: 1}),
+    ]);
+    const response = new McpResponse(createMockServerConfig());
+    response.setPage(page);
+    response.setIncludeNetworkRequests(true, {serviceWorkerId: 'sw-1'});
+
+    const {content} = await response.handle(context);
+
+    sinon.assert.calledOnceWithExactly(
+      context.getServiceWorkerNetworkData,
+      'sw-1',
+    );
+    sinon.assert.notCalled(page.getNetworkRequests);
+    assert.ok(
+      getTextContent(content[0]).includes('https://sw.example/data.json'),
+    );
+  });
+
   it("doesn't list the issue message if mapping returns null", async t => {
     await withMcpContext(async (response, context) => {
       const mockAggregatedIssue = getMockAggregatedIssue();
@@ -1294,48 +1395,69 @@ describe('McpResponse network pagination', () => {
 
 describe('extensions', () => {
   it('lists extensions', async t => {
-    await withMcpContext(async (response, context) => {
-      response.setListExtensions();
-      // Empty state testing
-      const emptyResult = await response.handle(context);
-      const emptyText = getTextContent(emptyResult.content[0]);
-      assert.ok(
-        emptyText.includes('No unpacked extensions found.'),
-        'Should show message for empty extensions',
-      );
+    const context = createMockMcpContext();
+    context.listExtensions.resolves(new Map());
 
-      response.resetResponseLineForTesting();
-      // Testing with extensions
-      context.listExtensions = async () =>
-        await Promise.resolve(
-          new Map<string, Extension>([
-            [
-              'id1',
-              {
-                id: 'id1',
-                name: 'Extension 1',
-                version: '1.0',
-                enabled: true,
-                path: '/path/to/ext1',
-              } as Extension,
-            ],
-            [
-              'id2',
-              {
-                id: 'id2',
-                name: 'Extension 2',
-                version: '2.0',
-                enabled: false,
-                path: '/path/to/ext2',
-              } as Extension,
-            ],
-          ]),
-        );
-      response.setListExtensions();
-      const {content, structuredContent} = await response.handle(context);
+    const emptyResponse = new McpResponse(createMockServerConfig());
+    emptyResponse.setListExtensions();
+    const emptyResult = await emptyResponse.handle(context);
+    const emptyText = getTextContent(emptyResult.content[0]);
+    assert.ok(
+      emptyText.includes('No unpacked extensions found.'),
+      'Should show message for empty extensions',
+    );
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(emptyResult.structuredContent)),
+      {extensions: []},
+    );
 
-      t.assert.snapshot(getTextContent(content[0]));
-      t.assert.snapshot(stabilizeStructuredContent(structuredContent));
+    context.listExtensions.resolves(
+      new Map([
+        [
+          'id1',
+          createMockExtension({
+            id: 'id1',
+            name: 'Extension 1',
+            version: '1.0',
+            enabled: true,
+            path: '/path/to/ext1',
+          }),
+        ],
+        [
+          'id2',
+          createMockExtension({
+            id: 'id2',
+            name: 'Extension 2',
+            version: '2.0',
+            enabled: false,
+            path: '/path/to/ext2',
+          }),
+        ],
+      ]),
+    );
+    const response = new McpResponse(createMockServerConfig());
+    response.setListExtensions();
+    const {content, structuredContent} = await response.handle(context);
+
+    t.assert.snapshot(getTextContent(content[0]));
+    t.assert.snapshot(stabilizeStructuredContent(structuredContent));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(structuredContent)), {
+      extensions: [
+        {
+          id: 'id1',
+          name: 'Extension 1',
+          version: '1.0',
+          enabled: true,
+          path: '/path/to/ext1',
+        },
+        {
+          id: 'id2',
+          name: 'Extension 2',
+          version: '2.0',
+          enabled: false,
+          path: '/path/to/ext2',
+        },
+      ],
     });
   });
 });
@@ -1958,13 +2080,8 @@ describe('McpResponse heap snapshot formatting', () => {
     );
   });
 
-  it('sorts nodes descending by retainedSize and formats pagination summaries', async () => {
+  it('preserves provider order and formats pagination summaries', async () => {
     const response = new McpResponse(createMockServerConfig());
-    const nodeSmall = createMockHeapSnapshotNode({
-      id: 1,
-      name: 'SmallNode',
-      retainedSize: 100,
-    });
     const nodeLarge = createMockHeapSnapshotNode({
       id: 2,
       name: 'LargeNode',
@@ -1975,12 +2092,17 @@ describe('McpResponse heap snapshot formatting', () => {
       name: 'MediumNode',
       retainedSize: 200,
     });
+    const nodeSmall = createMockHeapSnapshotNode({
+      id: 1,
+      name: 'SmallNode',
+      retainedSize: 100,
+    });
 
     const itemsRange =
       new DevTools.HeapSnapshotModel.HeapSnapshotModel.ItemsRange(0, 3, 3, [
-        nodeSmall,
         nodeLarge,
         nodeMedium,
+        nodeSmall,
       ]);
 
     response.setHeapSnapshotNodes(itemsRange, {
@@ -2001,11 +2123,59 @@ describe('McpResponse heap snapshot formatting', () => {
     assert.notStrictEqual(mediumIndex, -1, 'MediumNode should be present');
     assert.ok(
       largeIndex < mediumIndex,
-      'LargeNode should precede MediumNode due to descending retainedSize sorting',
+      'LargeNode should precede MediumNode according to provider order',
     );
     assert.ok(
       !text.includes('SmallNode'),
       'SmallNode should be on page 1, not page 0',
+    );
+  });
+
+  it('preserves provider order in structured content and formatted text', async () => {
+    const response = new McpResponse(createMockServerConfig());
+    const nodes = [
+      createMockHeapSnapshotNode({
+        id: 1,
+        name: 'Id1',
+        selfSize: 10,
+        retainedSize: 900,
+      }),
+      createMockHeapSnapshotNode({
+        id: 2,
+        name: 'Id2',
+        selfSize: 900,
+        retainedSize: 100,
+      }),
+      createMockHeapSnapshotNode({
+        id: 3,
+        name: 'Id3',
+        selfSize: 100,
+        retainedSize: 500,
+      }),
+    ];
+    response.setHeapSnapshotNodes(
+      new DevTools.HeapSnapshotModel.HeapSnapshotModel.ItemsRange(
+        0,
+        3,
+        3,
+        nodes,
+      ),
+    );
+
+    const {content, structuredContent} = await response.handle(
+      createMockMcpContext(),
+    );
+
+    assert.deepStrictEqual(
+      Reflect.get(structuredContent, 'heapSnapshotNodes'),
+      nodes,
+    );
+    const text = getTextContent(content[0]);
+    const positions = nodes.map(node => text.indexOf(node.name));
+    assert.ok(positions.every(position => position >= 0));
+    assert.deepStrictEqual(
+      positions,
+      [...positions].sort((a, b) => a - b),
     );
   });
 
@@ -2213,6 +2383,50 @@ describe('McpResponse heap snapshot formatting', () => {
     );
     const toonDetailedText = getTextContent(toonDetailedResult.content[0]);
     assert.ok(toonDetailedText.includes('Test...'));
+  });
+
+  describe('duplicate string node IDs', () => {
+    const nodes = Array.from({length: 2000}, (_, i) => ({
+      id: i + 1,
+      selfSize: 1,
+      retainedSize: 1,
+      distance: 1,
+    }));
+    const group = {
+      value: 'duplicate',
+      count: nodes.length,
+      totalSelfSize: 2000,
+      totalRetainedSize: 2000,
+      nodes,
+    };
+
+    it('limits node IDs per group by default', async () => {
+      const response = new McpResponse(createMockServerConfig());
+      response.setHeapSnapshotDuplicateStrings([group]);
+      const result = await response.handle(createMockMcpContext());
+      const text = getTextContent(result.content[0]);
+      assert.ok(text.includes('"duplicate",2000,'));
+      assert.ok(text.includes('(+1990 omitted)'));
+      assert.ok(!text.includes('@2000'));
+      assert.deepStrictEqual(
+        Reflect.get(result.structuredContent, 'heapSnapshotDuplicateStrings'),
+        [{...group, nodes: nodes.slice(0, 10), omittedNodeIds: 1990}],
+      );
+    });
+
+    it('returns all node IDs when the limit covers the group', async () => {
+      const response = new McpResponse(createMockServerConfig());
+      response.setHeapSnapshotDuplicateStrings([group], {maxNodeIds: 2000});
+      const result = await response.handle(createMockMcpContext());
+      const text = getTextContent(result.content[0]);
+      assert.ok(text.includes('"duplicate",2000,'));
+      assert.ok(text.includes('@2000'));
+      assert.ok(!text.includes('omitted'));
+      assert.deepStrictEqual(
+        Reflect.get(result.structuredContent, 'heapSnapshotDuplicateStrings'),
+        [{...group, omittedNodeIds: 0}],
+      );
+    });
   });
 
   it('formats duplicate strings with pagination and object details', async () => {

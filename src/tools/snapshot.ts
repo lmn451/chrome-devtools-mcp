@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {zod} from '../third_party/index.js';
-import {TimeoutError} from '../third_party/browser.js';
+import {loadBrowser, zod} from '../third_party/index.js';
 
 import {ToolCategory} from './categories.js';
 import {
@@ -25,6 +24,14 @@ in the DevTools Elements panel (if any).`,
     readOnlyHint: false,
   },
   schema: {
+    selector: zod
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        'Return the accessibility subtree of the first main-frame element matching a Puppeteer selector (CSS, ::-p-text, ::-p-xpath, or >>>). Omit for the whole page. Returns an error if the element or its accessibility content is missing.',
+      ),
     verbose: zod
       .boolean()
       .optional()
@@ -45,6 +52,7 @@ in the DevTools Elements panel (if any).`,
   },
   handler: async (request, response) => {
     response.includeSnapshot({
+      selector: request.params.selector,
       verbose: request.params.verbose ?? false,
       filePath: request.params.filePath,
     });
@@ -89,6 +97,7 @@ export const waitFor: PageToolFactory = definePageTool(() => ({
         visible: request.params.visible,
       });
     } catch (error) {
+      const {TimeoutError} = await loadBrowser();
       if (error instanceof TimeoutError) {
         throw new TimeoutError(
           `${error.message}. Text matching is case-sensitive. DOM text must ` +

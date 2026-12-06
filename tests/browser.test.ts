@@ -5,21 +5,25 @@
  */
 
 import assert from 'node:assert';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {finished} from 'node:stream/promises';
 import {describe, it} from 'node:test';
 
 import sinon from 'sinon';
 import {BrowserManager} from '../src/BrowserManager.js';
 import {puppeteer, type Browser} from '../src/third_party/browser.js';
+import {flushLogs, saveLogsToFile} from '../src/utils/logger.js';
 
 import {
+  createMockChildProcess,
   createMockPuppeteerBrowser,
   createMockPuppeteerTarget,
   createMockServerConfig,
 } from './mocks.js';
 import {serverHooks} from './server.js';
-import {getExecutablePath} from './utils.js';
+import {createTempDir, getExecutablePath} from './utils.js';
 
 async function safeClose(browser: Browser) {
   try {
@@ -63,6 +67,9 @@ describe('browser', () => {
 
   describe('BrowserManager', () => {
     it('preserves WebSocket connection credentials for Puppeteer while redacting logs', async () => {
+      using dir = createTempDir('browser-log-redaction-');
+      const logPath = path.join(dir.path, 'connect.log');
+      const logFile = saveLogsToFile(logPath);
       const pptrBrowser = createMockPuppeteerBrowser();
       const connectStub = sinon
         .stub(puppeteer, 'connect')
@@ -77,17 +84,34 @@ describe('browser', () => {
         createMockServerConfig({wsEndpoint: endpoint, wsHeaders: headers}),
       );
 
-      await manager.ensureBrowser();
+      try {
+        await manager.ensureBrowser();
 
-      sinon.assert.calledOnceWithMatch(connectStub, {
-        browserWSEndpoint: endpoint,
-        wsOptions: {headers},
-      });
-      assert.deepStrictEqual(
-        connectStub.firstCall.args[0].wsOptions?.headers,
-        headers,
-      );
-      await manager.close();
+        sinon.assert.calledOnceWithMatch(connectStub, {
+          browserWSEndpoint: endpoint,
+          wsOptions: {headers},
+        });
+        assert.deepStrictEqual(
+          connectStub.firstCall.args[0].wsOptions?.headers,
+          headers,
+        );
+        await manager.close();
+      } finally {
+        await flushLogs(logFile);
+      }
+
+      const logContent = fs.readFileSync(logPath, 'utf8');
+      assert.ok(logContent.includes('Connecting Puppeteer to '));
+      assert.ok(logContent.includes('"Authorization":"[REDACTED]"'));
+      assert.ok(logContent.includes('"X-Test":"[REDACTED]"'));
+      for (const secret of [
+        'password',
+        'WS_SECRET_123',
+        'HEADER_SECRET_456',
+        'visible',
+      ]) {
+        assert.ok(!logContent.includes(secret));
+      }
     });
 
     it('launches a browser when no connect options are set and closes it on close()', async () => {
@@ -187,6 +211,36 @@ describe('browser', () => {
       });
     });
 
+    it('disables following symlinks in Puppeteer before launching', async () => {
+      const setFollowSymlinksStub = sinon.stub(puppeteer, 'setFollowSymlinks');
+      const launchStub = sinon
+        .stub(puppeteer, 'launch')
+        .resolves(createMockPuppeteerBrowser());
+      const manager = new BrowserManager(
+        createMockServerConfig({isolated: true}),
+      );
+
+      await manager.ensureBrowser();
+
+      sinon.assert.calledOnceWithExactly(setFollowSymlinksStub, false);
+      sinon.assert.callOrder(setFollowSymlinksStub, launchStub);
+    });
+
+    it('disables following symlinks in Puppeteer before connecting', async () => {
+      const setFollowSymlinksStub = sinon.stub(puppeteer, 'setFollowSymlinks');
+      const connectStub = sinon
+        .stub(puppeteer, 'connect')
+        .resolves(createMockPuppeteerBrowser());
+      const manager = new BrowserManager(
+        createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+      );
+
+      await manager.ensureBrowser();
+
+      sinon.assert.calledOnceWithExactly(setFollowSymlinksStub, false);
+      sinon.assert.callOrder(setFollowSymlinksStub, connectStub);
+    });
+
     it('connects to a browser when browserUrl is set and disconnects on close()', async () => {
       const pptrBrowser = createMockPuppeteerBrowser();
       const launchStub = sinon.stub(puppeteer, 'launch');
@@ -212,6 +266,176 @@ describe('browser', () => {
       await manager.close();
       sinon.assert.calledOnceWithExactly(pptrBrowser.disconnect);
       sinon.assert.notCalled(pptrBrowser.close);
+    });
+
+    describe('connect retries', () => {
+      const transient = (code = 'ECONNREFUSED') =>
+        Object.assign(new Error(`connect ${code} 127.0.0.1:9222`), {code});
+
+      it('retries a --browserUrl fetch failure and then succeeds', async () => {
+        const clock = sinon.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        const pptrBrowser = createMockPuppeteerBrowser();
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .onFirstCall()
+          .rejects(
+            new TypeError('Failed to fetch browser webSocket URL', {
+              cause: new TypeError('fetch failed', {cause: transient()}),
+            }),
+          )
+          .onSecondCall()
+          .resolves(pptrBrowser);
+        const manager = new BrowserManager(
+          createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+        );
+
+        const ensurePromise = manager.ensureBrowser();
+        await clock.tickAsync(249);
+        sinon.assert.calledOnce(connectStub);
+
+        await clock.tickAsync(1);
+        assert.strictEqual(await ensurePromise, pptrBrowser);
+        sinon.assert.calledTwice(connectStub);
+      });
+
+      it('retries a ws ErrorEvent wrapping an all-transient AggregateError', async () => {
+        const clock = sinon.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        const pptrBrowser = createMockPuppeteerBrowser();
+        const errorEvent = {
+          type: 'error',
+          message: '',
+          error: new AggregateError([transient(), transient('ECONNRESET')], ''),
+        };
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .onFirstCall()
+          .rejects(errorEvent)
+          .onSecondCall()
+          .resolves(pptrBrowser);
+        const manager = new BrowserManager(
+          createMockServerConfig({wsEndpoint: 'ws://127.0.0.1:9222/devtools'}),
+        );
+
+        const ensurePromise = manager.ensureBrowser();
+        await clock.tickAsync(250);
+        assert.strictEqual(await ensurePromise, pptrBrowser);
+        sinon.assert.calledTwice(connectStub);
+      });
+
+      it('surfaces the last transient error after 3 attempts with exponential backoff', async () => {
+        const clock = sinon.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .rejects(transient());
+        const manager = new BrowserManager(
+          createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+        );
+
+        const rejection = assert.rejects(manager.ensureBrowser(), err => {
+          assert.ok(err instanceof Error);
+          assert.ok(err.cause instanceof Error);
+          assert.match(err.cause.message, /ECONNREFUSED/);
+          return true;
+        });
+
+        await clock.tickAsync(249);
+        sinon.assert.calledOnce(connectStub);
+
+        await clock.tickAsync(1);
+        sinon.assert.calledTwice(connectStub);
+
+        await clock.tickAsync(499);
+        sinon.assert.calledTwice(connectStub);
+
+        await clock.tickAsync(1);
+        await rejection;
+        sinon.assert.calledThrice(connectStub);
+      });
+
+      for (const [name, error] of [
+        ['an invalid URL', new TypeError('Invalid URL')],
+        [
+          'a denied consent (403)',
+          new Error('Unexpected server response: 403'),
+        ],
+        [
+          'a permanent root cause under a transient wrapper',
+          new Error('WebSocket connection failed', {
+            cause: Object.assign(new Error('Permission denied'), {
+              code: 'EACCES',
+            }),
+          }),
+        ],
+        [
+          'a mixed AggregateError',
+          new AggregateError(
+            [transient(), new Error('Unexpected server response: 403')],
+            '',
+          ),
+        ],
+      ] as const) {
+        it(`does not retry ${name}`, async () => {
+          const connectStub = sinon.stub(puppeteer, 'connect').rejects(error);
+          const manager = new BrowserManager(
+            createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+          );
+
+          await assert.rejects(manager.ensureBrowser());
+          sinon.assert.calledOnce(connectStub);
+        });
+      }
+
+      it('stops retrying when closed during backoff', async () => {
+        const clock = sinon.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .rejects(transient());
+        const manager = new BrowserManager(
+          createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+        );
+
+        const rejection = assert.rejects(manager.ensureBrowser());
+        await clock.tickAsync(100);
+        sinon.assert.calledOnce(connectStub);
+        assert.strictEqual(clock.countTimers(), 1);
+
+        const closePromise = manager.close();
+        await clock.tickAsync(150);
+
+        await Promise.all([rejection, closePromise]);
+        sinon.assert.calledOnce(connectStub);
+      });
+
+      it('stops retrying when abandoned during backoff', async () => {
+        const clock = sinon.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        const connectStub = sinon
+          .stub(puppeteer, 'connect')
+          .rejects(transient());
+        const manager = new BrowserManager(
+          createMockServerConfig({browserUrl: 'http://127.0.0.1:9222'}),
+        );
+
+        const rejection = assert.rejects(manager.ensureBrowser());
+        await clock.tickAsync(100);
+        sinon.assert.calledOnce(connectStub);
+        assert.strictEqual(clock.countTimers(), 1);
+
+        manager.abandonPendingAttempt();
+        await clock.tickAsync(150);
+
+        await rejection;
+        sinon.assert.calledOnce(connectStub);
+      });
     });
 
     it('enables WebSocket keep-alive and passes wsHeaders when connecting', async () => {
@@ -325,6 +549,57 @@ describe('browser', () => {
       const second = await manager.ensureBrowser();
       assert.strictEqual(second, pptrBrowser2);
       sinon.assert.calledTwice(launchStub);
+    });
+
+    it('keeps the log file open when a launched browser exits', async () => {
+      using dir = createTempDir('browser-log-file-');
+      const logPath = path.join(dir.path, 'browser.log');
+      const logFile = fs.createWriteStream(logPath);
+      const firstProcess = createMockChildProcess();
+      const secondProcess = createMockChildProcess();
+      const firstBrowser = createMockPuppeteerBrowser();
+      const secondBrowser = createMockPuppeteerBrowser();
+      firstBrowser.process.returns(firstProcess);
+      secondBrowser.process.returns(secondProcess);
+      sinon
+        .stub(puppeteer, 'launch')
+        .onFirstCall()
+        .resolves(firstBrowser)
+        .onSecondCall()
+        .resolves(secondBrowser);
+      const manager = new BrowserManager(
+        createMockServerConfig({headless: true, isolated: true}),
+        {logFile},
+      );
+
+      try {
+        await manager.ensureBrowser();
+        firstProcess.stdout.end('first stdout\n');
+        firstProcess.stderr.end('first stderr\n');
+        await Promise.all([
+          finished(firstProcess.stdout),
+          finished(firstProcess.stderr),
+        ]);
+        assert.strictEqual(logFile.writableEnded, false);
+
+        firstBrowser.emit('disconnected', undefined);
+        await manager.ensureBrowser();
+        secondProcess.stdout.end('second stdout\n');
+        secondProcess.stderr.end('second stderr\n');
+        await Promise.all([
+          finished(secondProcess.stdout),
+          finished(secondProcess.stderr),
+        ]);
+      } finally {
+        await manager.close();
+        logFile.end();
+        await finished(logFile);
+      }
+
+      assert.deepStrictEqual(
+        fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).sort(),
+        ['first stderr', 'first stdout', 'second stderr', 'second stdout'],
+      );
     });
 
     it('waits for in-flight launch, closes browser, and rejects ensureBrowser() when close() is called mid-launch', async () => {
@@ -683,6 +958,163 @@ describe('browser', () => {
         assert.strictEqual(err.cause, puppeteerError);
         return true;
       });
+    });
+
+    it('explains macOS Files & Folders permission when autoConnect is denied reading DevToolsActivePort without userDataDir', async () => {
+      sinon.stub(os, 'platform').returns('darwin');
+      const epermError = Object.assign(
+        new Error(
+          "EPERM: operation not permitted, open '/Users/test/Library/Application Support/Google/Chrome/DevToolsActivePort'",
+        ),
+        {code: 'EPERM'},
+      );
+      const puppeteerError = new Error(
+        'Could not read DevToolsActivePort for chrome at /Users/test/Library/Application Support/Google/Chrome/DevToolsActivePort: permission denied',
+        {cause: epermError},
+      );
+      sinon.stub(puppeteer, 'connect').rejects(puppeteerError);
+
+      const manager = new BrowserManager(
+        createMockServerConfig({
+          autoConnect: true,
+          channel: 'stable',
+        }),
+      );
+
+      await assert.rejects(manager.ensureBrowser(), err => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(
+          err.message,
+          'Could not connect to Chrome: macOS blocked reading DevToolsActivePort. Grant the host application (such as your terminal or IDE) access to Google Chrome in System Settings > Privacy & Security > Files & Folders, then try again.',
+        );
+        assert.strictEqual(err.cause, puppeteerError);
+        return true;
+      });
+    });
+
+    it('explains file permissions when autoConnect is denied reading DevToolsActivePort on non-macOS', async () => {
+      sinon.stub(os, 'platform').returns('linux');
+      const eaccesError = Object.assign(
+        new Error(
+          "EACCES: permission denied, open '/home/test/.config/google-chrome/DevToolsActivePort'",
+        ),
+        {code: 'EACCES'},
+      );
+      const puppeteerError = new Error(
+        'Could not read DevToolsActivePort for chrome at /home/test/.config/google-chrome/DevToolsActivePort: permission denied',
+        {cause: eaccesError},
+      );
+      sinon.stub(puppeteer, 'connect').rejects(puppeteerError);
+
+      const manager = new BrowserManager(
+        createMockServerConfig({
+          autoConnect: true,
+          channel: 'stable',
+        }),
+      );
+
+      await assert.rejects(manager.ensureBrowser(), err => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(
+          err.message,
+          'Could not connect to Chrome: reading DevToolsActivePort was denied by file permissions. Check that the current user can read the Chrome profile directory, then try again.',
+        );
+        assert.strictEqual(err.cause, puppeteerError);
+        return true;
+      });
+    });
+
+    it('explains macOS Files & Folders permission when reading DevToolsActivePort in userDataDir fails with EPERM', async () => {
+      sinon.stub(os, 'platform').returns('darwin');
+      const userDataDir = '/Users/test/custom-chrome-profile';
+      const epermError = Object.assign(
+        new Error(
+          `EPERM: operation not permitted, open '${userDataDir}/DevToolsActivePort'`,
+        ),
+        {code: 'EPERM'},
+      );
+      sinon.stub(fs.promises, 'readFile').rejects(epermError);
+      const connectStub = sinon.stub(puppeteer, 'connect');
+
+      const manager = new BrowserManager(
+        createMockServerConfig({
+          autoConnect: true,
+          userDataDir,
+        }),
+      );
+
+      await assert.rejects(manager.ensureBrowser(), err => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(
+          err.message,
+          `Could not connect to Chrome in ${userDataDir}: macOS blocked reading DevToolsActivePort. Grant the host application (such as your terminal or IDE) access to Google Chrome in System Settings > Privacy & Security > Files & Folders, then try again.`,
+        );
+        assert.strictEqual(err.cause, epermError);
+        return true;
+      });
+      sinon.assert.notCalled(connectStub);
+    });
+
+    it('explains file permissions on darwin with EACCES when reading DevToolsActivePort in userDataDir fails', async () => {
+      sinon.stub(os, 'platform').returns('darwin');
+      const userDataDir = '/Users/test/custom-chrome-profile';
+      const eaccesError = Object.assign(
+        new Error(
+          `EACCES: permission denied, open '${userDataDir}/DevToolsActivePort'`,
+        ),
+        {code: 'EACCES'},
+      );
+      sinon.stub(fs.promises, 'readFile').rejects(eaccesError);
+      const connectStub = sinon.stub(puppeteer, 'connect');
+
+      const manager = new BrowserManager(
+        createMockServerConfig({
+          autoConnect: true,
+          userDataDir,
+        }),
+      );
+
+      await assert.rejects(manager.ensureBrowser(), err => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(
+          err.message,
+          `Could not connect to Chrome in ${userDataDir}: reading DevToolsActivePort was denied by file permissions. Check that the current user can read the Chrome profile directory, then try again.`,
+        );
+        assert.strictEqual(err.cause, eaccesError);
+        return true;
+      });
+      sinon.assert.notCalled(connectStub);
+    });
+
+    it('explains file permissions when reading DevToolsActivePort in userDataDir fails with EACCES on non-macOS', async () => {
+      sinon.stub(os, 'platform').returns('linux');
+      const userDataDir = '/home/test/custom-chrome-profile';
+      const eaccesError = Object.assign(
+        new Error(
+          `EACCES: permission denied, open '${userDataDir}/DevToolsActivePort'`,
+        ),
+        {code: 'EACCES'},
+      );
+      sinon.stub(fs.promises, 'readFile').rejects(eaccesError);
+      const connectStub = sinon.stub(puppeteer, 'connect');
+
+      const manager = new BrowserManager(
+        createMockServerConfig({
+          autoConnect: true,
+          userDataDir,
+        }),
+      );
+
+      await assert.rejects(manager.ensureBrowser(), err => {
+        assert.ok(err instanceof Error);
+        assert.strictEqual(
+          err.message,
+          `Could not connect to Chrome in ${userDataDir}: reading DevToolsActivePort was denied by file permissions. Check that the current user can read the Chrome profile directory, then try again.`,
+        );
+        assert.strictEqual(err.cause, eaccesError);
+        return true;
+      });
+      sinon.assert.notCalled(connectStub);
     });
   });
 
