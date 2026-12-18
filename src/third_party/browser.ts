@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 // The heavy bundle with Puppeteer, @puppeteer/browsers and the DevTools
 // frontend. Only code that runs once a tool call needs a browser or DevTools
@@ -12,7 +10,7 @@
 import './index.js';
 
 // eslint-disable-next-line no-restricted-imports
-import * as DevToolsRoot from '../../third_party/devtools-frontend/front_end/core/root/root.js';
+import * as DevToolsRoot from '../../../front_end/core/root/root.js';
 
 export {
   Accessibility,
@@ -26,7 +24,6 @@ export {
   CDPSession,
   CDPSessionEvent,
   Connection,
-  ScreenRecorder,
   Target,
   TargetType,
   TimeoutError,
@@ -67,4 +64,4 @@ DevToolsRoot.Runtime.experiments.register({
   requiresChromeRestart: false,
 });
 
-export * as DevTools from '../../third_party/devtools-frontend/mcp/mcp.js';
+export * as DevTools from './devtools/devtools.js';

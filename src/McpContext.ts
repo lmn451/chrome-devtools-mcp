@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -10,7 +8,13 @@ import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 
+import type {UncaughtError} from './collectors/PageCollector.js';
+import {ServiceWorkerCollector} from './collectors/ServiceWorkerCollector.js';
+import type {ParsedArguments} from './config/mcp-options.js';
+import type {ReadonlyServerConfig} from './config/ServerConfig.js';
 import {overrideDevToolsGlobals} from './devtools/DevtoolsUtils.js';
+import {McpPage} from './McpPage.js';
+import {McpWorker} from './McpWorker.js';
 import type {
   HeapSnapshotManager,
   HeapSnapshotAggregateData,
@@ -20,10 +24,7 @@ import type {
   HeapEdgesQueryOptions,
   HeapQueryOptions,
 } from './processors/HeapSnapshotManager.js';
-import {McpPage} from './McpPage.js';
-import type {UncaughtError} from './collectors/PageCollector.js';
-import {ServiceWorkerCollector} from './collectors/ServiceWorkerCollector.js';
-import {Mutex, type Root} from './third_party/index.js';
+import type {TraceResult} from './processors/PerformanceTrace.js';
 import {
   Locator,
   type Browser,
@@ -42,8 +43,7 @@ import {
   type Extension,
   type DevTools,
 } from './third_party/browser.js';
-import type {ParsedArguments} from './config/mcp-options.js';
-import type {ReadonlyServerConfig} from './config/ServerConfig.js';
+import {Mutex, type Root} from './third_party/index.js';
 import {ToolCategory} from './tools/categories.js';
 import {
   CLOSE_PAGE_ERROR,
@@ -54,9 +54,7 @@ import {
   type DevToolsData,
   type SupportedExtensions,
 } from './tools/ToolDefinition.js';
-import type {TraceResult} from './processors/PerformanceTrace.js';
 import type {Logger} from './types.js';
-import {McpWorker} from './McpWorker.js';
 import {
   fileUrlToPathWithPosixFallback,
   getTempFilePath,
@@ -80,6 +78,7 @@ import {
   validateUrlNotBlocked,
 } from './utils/network.js';
 import {raceWithTimeout} from './utils/raceWithTimeout.js';
+import {normalizePageTarget} from './utils/target.js';
 import type {TaskQueue, TaskRunner} from './utils/TaskRunner.js';
 import {isAllowedUrl} from './utils/url.js';
 
@@ -92,8 +91,9 @@ export interface McpContextOptions {
   // Creates the context queue and the page queues.
   taskRunner: TaskRunner;
   // Returns the browser to use. Called by ensureBrowser(), so the browser
-  // connection is only established once a tool needs it.
-  getBrowser: () => Promise<Browser>;
+  // connection is only established once a tool needs it. The deadline, when
+  // provided, is a performance.now() timestamp.
+  getBrowser: (deadline?: number) => Promise<Browser>;
 }
 
 interface OptionGate {
@@ -431,13 +431,13 @@ export class McpContext implements Context, BrowserlessContext {
    * changed since the last call (e.g. after a reconnect), all
    * browser-dependent state is rebuilt for the new browser.
    */
-  async ensureBrowser(): Promise<Browser> {
+  async ensureBrowser(deadline?: number): Promise<Browser> {
     if (this.#terminalDisposed) {
       throw new Error('MCP context is disposed.');
     }
     const requestId = ++this.#ensureRequestSequence;
     const requestedDisposeGeneration = this.#disposeGeneration;
-    const browser = await this.#options.getBrowser();
+    const browser = await this.#options.getBrowser(deadline);
     if (requestedDisposeGeneration !== this.#disposeGeneration) {
       throw new Error('Browser was replaced before initialization.');
     }
@@ -771,7 +771,7 @@ export class McpContext implements Context, BrowserlessContext {
     } else {
       page = await this.browser.newPage({background});
     }
-    const mcpPage = this.#createMcpPage(page.target());
+    const mcpPage = this.#createMcpPage(normalizePageTarget(page.target()));
     await mcpPage.init({emulateFocus: true});
     this.selectPage(mcpPage);
     await this.createPagesSnapshot();
@@ -781,6 +781,11 @@ export class McpContext implements Context, BrowserlessContext {
     const page = this.getPageById(pageId);
     if (this.#mcpPages.size === 1) {
       throw new Error(CLOSE_PAGE_ERROR);
+    }
+    if (page.isUnloaded()) {
+      this.#mcpPages.delete(page.target);
+      await page.close();
+      return;
     }
     await page.init({emulateFocus: false});
     const pptrPage = page.pptrPage;
@@ -879,7 +884,9 @@ export class McpContext implements Context, BrowserlessContext {
     try {
       // @ts-expect-error use existing browser connection (internal Puppeteer API).
       const connection: Connection = this.browser._connection;
-      const {targetInfos} = await connection.send('Target.getTargets');
+      const {targetInfos} = await connection.send('Target.getTargets', {
+        filter: [{type: 'tab', exclude: false}, {}],
+      });
       return new Map(targetInfos.map(info => [info.targetId, info]));
     } catch (err) {
       this.logger?.('Failed to fetch target infos', err);
@@ -917,7 +924,7 @@ export class McpContext implements Context, BrowserlessContext {
 
   async getDevToolsData(page?: McpPage): Promise<DevToolsData | undefined> {
     const targetPage = page ?? this.#selectedPage;
-    if (!targetPage) {
+    if (!targetPage || targetPage.isUnloaded()) {
       return undefined;
     }
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -1176,7 +1183,8 @@ export class McpContext implements Context, BrowserlessContext {
       this.#selectedPage.isClosed() ||
       !this.#isPageTarget(this.#selectedPage.target)
     ) {
-      if (pages[0]) {
+      const fallbackPage = pages.find(p => !p.isUnloaded()) ?? pages[0];
+      if (fallbackPage) {
         // Record the automatic change so the response can surface it. Skipped on
         // first connect, when there was no prior selection to replace.
         if (this.#selectedPage) {
@@ -1184,7 +1192,7 @@ export class McpContext implements Context, BrowserlessContext {
             wasClosed: this.#selectedPage.isClosed(),
           };
         }
-        this.#selectPage(pages[0]);
+        this.#selectPage(fallbackPage);
       } else if (this.#selectedPage) {
         const wasClosed = Boolean(this.#selectedPage.isClosed());
         if (!wasClosed) {
@@ -1195,7 +1203,11 @@ export class McpContext implements Context, BrowserlessContext {
       }
     }
 
-    if (this.#selectedPage && !this.#selectedPage.isClosed()) {
+    if (
+      this.#selectedPage &&
+      !this.#selectedPage.isClosed() &&
+      !this.#selectedPage.isUnloaded()
+    ) {
       // Automatic page snapshots must preserve real focus on untouched tabs.
       await this.#selectedPage.init({emulateFocus: false});
       this.#assertCurrentBrowser(currentBrowser, currentGeneration);
@@ -1205,7 +1217,11 @@ export class McpContext implements Context, BrowserlessContext {
   }
 
   #isPageTarget(target: Target): boolean {
-    if (target.subtype()) {
+    if (target.subtype() && !target.isUnloaded()) {
+      return false;
+    }
+    const type = target.type();
+    if (type === 'page' && normalizePageTarget(target) !== target) {
       return false;
     }
     const existingMcpPage =
@@ -1225,8 +1241,7 @@ export class McpContext implements Context, BrowserlessContext {
     ) {
       return false;
     }
-    const type = target.type();
-    if (type === 'page') {
+    if (type === 'tab' || type === 'page') {
       return true;
     }
     if (
@@ -1339,8 +1354,9 @@ export class McpContext implements Context, BrowserlessContext {
     if (!extension) {
       throw new Error(`Extension with ID ${id} not found.`);
     }
-    const page = this.getSelectedMcpPage().pptrPage;
-    await extension.triggerAction(page);
+    const selectedPage = this.getSelectedMcpPage();
+    await selectedPage.init({emulateFocus: true});
+    await extension.triggerAction(selectedPage.pptrPage);
   }
 
   listExtensions(): Promise<Map<string, Extension>> {

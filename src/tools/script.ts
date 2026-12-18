@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import {pathToFileURL} from 'node:url';
 
@@ -158,31 +156,25 @@ Example with arguments: \`(el) => el.innerText\`
               response.appendResponseLine(serviceWorkerTraceConflictMessage);
               return;
             }
-            const result = await context
-              .getSelectedMcpPage()
-              .waitForEventsAfterAction(
-                async () => {
-                  await performEvaluation(
-                    worker,
-                    source,
-                    format,
-                    [],
-                    response,
-                    {
-                      filePath,
-                      context,
-                      signal: request.signal,
-                    },
-                  );
-                },
-                // Service workers cannot interact with the DOM, so never wait for it.
-                {
-                  handleDialog: dialogAction ?? 'accept',
-                  waitForStableDom: false,
-                },
-              );
+            const evaluate = async (): Promise<void> => {
+              await performEvaluation(worker, source, format, [], response, {
+                filePath,
+                context,
+                signal: request.signal,
+              });
+            };
+            const selectedPage = context.getSelectedMcpPage();
+            if (selectedPage.isUnloaded()) {
+              await evaluate();
+              return;
+            }
+            const result = await selectedPage.waitForEventsAfterAction(
+              evaluate,
+              // Service workers cannot interact with the DOM, so never wait for it.
+              {handleDialog: dialogAction ?? 'accept', waitForStableDom: false},
+            );
             if (result.dialogHandled) {
-              context.getSelectedMcpPage().clearDialog();
+              selectedPage.clearDialog();
             }
             response.attachWaitForResult(result);
           });

@@ -1,13 +1,10 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import assert from 'node:assert';
 import fs from 'node:fs';
 import {describe, it} from 'node:test';
-
 import sinon from 'sinon';
 
 import {ConfigLocator} from '../../src/config/ConfigLocator.js';
@@ -31,6 +28,19 @@ describe('ServerConfig', () => {
       locator,
     ).parseConfig();
   }
+
+  it('defaults to background tabs only for shared HTTP servers', () => {
+    assert.strictEqual(parseConfig().resolved.backgroundNewPages, false);
+    assert.strictEqual(
+      parseConfig(['--http-port=9333']).resolved.backgroundNewPages,
+      true,
+    );
+    assert.strictEqual(
+      parseConfig(['--http-port=9333', '--no-background-new-pages']).resolved
+        .backgroundNewPages,
+      false,
+    );
+  });
 
   describe('validateConflicts', () => {
     it('accepts a single argument from a conflict group', () => {
@@ -73,17 +83,6 @@ describe('ServerConfig', () => {
       assert.throws(
         () => ServerConfig.validateImplications({wsHeaders: {Auth: 'token'}}),
         /Implications failed:\n {2}wsHeaders -> wsEndpoint/,
-      );
-    });
-
-    it('rejects when implying key is set but implied key is negated', () => {
-      assert.throws(
-        () =>
-          ServerConfig.validateImplications({
-            experimentalFfmpegPath: '/bin/ffmpeg',
-            experimentalScreencast: false,
-          }),
-        /Implications failed:\n {2}experimentalFfmpegPath -> experimentalScreencast/,
       );
     });
   });

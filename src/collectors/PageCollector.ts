@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import {FakeIssuesManager} from '../devtools/DevtoolsUtils.js';
 import {
@@ -225,6 +223,23 @@ export class PageCollector<T> {
   }
 }
 
+/**
+ * Disposes the argument handles of a console message. Other items have no
+ * handles to dispose.
+ */
+export function disposeConsoleMessageArgs(
+  item: ConsoleMessage | Error | DevTools.AggregatedIssue | UncaughtError,
+): void {
+  if (!('args' in item)) {
+    return;
+  }
+  for (const arg of item.args()) {
+    void arg.dispose().catch(error => {
+      logger?.('Failed to dispose a console message argument', error);
+    });
+  }
+}
+
 export class ConsoleCollector extends PageCollector<
   ConsoleMessage | Error | DevTools.AggregatedIssue | UncaughtError
 > {
@@ -262,14 +277,7 @@ export class ConsoleCollector extends PageCollector<
     >,
   ): void {
     for (const item of items) {
-      if (!('args' in item)) {
-        continue;
-      }
-      for (const arg of item.args()) {
-        void arg.dispose().catch(error => {
-          logger?.('Failed to dispose a console message argument', error);
-        });
-      }
+      disposeConsoleMessageArgs(item);
     }
   }
 }
@@ -370,6 +378,7 @@ class PageEventSubscriber {
         null,
         // @ts-expect-error Protocol types diverge.
         inspectorIssue,
+        null,
       )[0];
       if (!issue) {
         logger?.('No issue mapping for the issue: ', inspectorIssue.code);

@@ -1,14 +1,11 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import assert from 'node:assert';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {after, describe, it} from 'node:test';
-
 import sinon from 'sinon';
 
 import type {ParsedArguments} from '../src/config/mcp-options.js';
@@ -16,10 +13,14 @@ import type {TargetUniverse} from '../src/devtools/DevtoolsUtils.js';
 import {ConsoleFormatter} from '../src/formatters/ConsoleFormatter.js';
 import type {McpContext} from '../src/McpContext.js';
 import {McpResponse} from '../src/McpResponse.js';
+import {
+  parseRawTraceBuffer,
+  traceResultIsSuccess,
+  type InsightName,
+  type TraceResult,
+} from '../src/processors/PerformanceTrace.js';
 import {TextSnapshot} from '../src/TextSnapshot.js';
-import {DevTools} from '../src/third_party/browser.js';
-import type {TextSnapshotNode} from '../src/types.js';
-import {parseByteSizeRange} from '../src/utils/bytes.js';
+import {DevTools, TargetType} from '../src/third_party/browser.js';
 import {
   closePage,
   listPages,
@@ -27,14 +28,9 @@ import {
   newPage,
   selectPage,
 } from '../src/tools/pages.js';
-import {
-  parseRawTraceBuffer,
-  traceResultIsSuccess,
-  type InsightName,
-} from '../src/processors/PerformanceTrace.js';
+import type {TextSnapshotNode} from '../src/types.js';
+import {parseByteSizeRange} from '../src/utils/bytes.js';
 
-import {serverHooks} from './server.js';
-import {loadTraceAsBuffer} from './trace-processing/fixtures/load.js';
 import {
   createHandlerMocks,
   createMockConsoleMessage,
@@ -65,6 +61,8 @@ import {
   createMockWebMCPTool,
   type MockMcpPage,
 } from './mocks.js';
+import {serverHooks} from './server.js';
+import {loadTraceAsBuffer} from './trace-processing/fixtures/load.js';
 import {
   createTempDir,
   getImageContent,
@@ -167,6 +165,121 @@ describe('McpResponse', () => {
         },
       ],
     });
+  });
+
+  it('renders [unloaded] and unloaded: true only for unloaded tabs', async () => {
+    const loadedTarget = createMockPuppeteerTarget({
+      type: TargetType.TAB,
+      url: 'https://example.com/loaded',
+      title: 'Loaded',
+    });
+    const unloadedTarget = createMockPuppeteerTarget({
+      type: TargetType.TAB,
+      url: 'https://example.com/unloaded',
+      title: 'Unloaded',
+      isUnloaded: true,
+    });
+    const loadedPage = createMockMcpPage({id: 1, target: loadedTarget});
+    loadedPage.url.returns('https://example.com/loaded');
+    loadedPage.getTitle.returns('Loaded');
+    const unloadedPage = createMockMcpPage({id: 2, target: unloadedTarget});
+    unloadedPage.url.returns('https://example.com/unloaded');
+    unloadedPage.getTitle.returns('Unloaded');
+
+    const context = createMockMcpContext({selectedPage: loadedPage});
+    context.getPages.returns([loadedPage, unloadedPage]);
+    context.isPageSelected.callsFake(p => p === loadedPage);
+    const response = new McpResponse(createMockServerConfig());
+    response.setIncludePages(true);
+
+    const result = await response.handle(context);
+    const text = getTextContent(result.content[0]);
+
+    assert.ok(
+      text.includes('1: Loaded (https://example.com/loaded) [selected]'),
+      text,
+    );
+    assert.ok(
+      !text.includes(
+        '1: Loaded (https://example.com/loaded) [selected] [unloaded]',
+      ),
+      text,
+    );
+    assert.ok(
+      text.includes('2: Unloaded (https://example.com/unloaded) [unloaded]'),
+      text,
+    );
+    assert.deepStrictEqual(result.structuredContent, {
+      pages: [
+        {
+          id: 1,
+          url: 'https://example.com/loaded',
+          title: 'Loaded',
+          selected: true,
+        },
+        {
+          id: 2,
+          url: 'https://example.com/unloaded',
+          title: 'Unloaded',
+          selected: false,
+          unloaded: true,
+        },
+      ],
+    });
+  });
+
+  it('skips page-bound tool discovery when the selected page is unloaded', async () => {
+    const unloadedTarget = createMockPuppeteerTarget({
+      type: TargetType.TAB,
+      url: 'https://example.com/unloaded',
+      isUnloaded: true,
+    });
+    const unloadedPage = createMockMcpPage({id: 1, target: unloadedTarget});
+    unloadedPage.url.returns('https://example.com/unloaded');
+
+    const context = createMockMcpContext({selectedPage: unloadedPage});
+    context.getPages.returns([unloadedPage]);
+    context.isPageSelected.returns(true);
+    const response = new McpResponse(
+      createMockServerConfig({
+        categoryExperimentalThirdParty: true,
+        categoryExperimentalWebmcp: true,
+      }),
+    );
+    response.setIncludePages(true);
+    response.setListThirdPartyDeveloperTools();
+    response.setListWebMcpTools();
+
+    const result = await response.handle(context);
+
+    sinon.assert.notCalled(unloadedPage.discoverThirdPartyDeveloperTools);
+    sinon.assert.notCalled(unloadedPage.getWebMcpTools);
+    assert.ok(
+      getTextContent(result.content[0]).includes(
+        '1: https://example.com/unloaded [selected] [unloaded]',
+      ),
+    );
+  });
+
+  it('skips console error collection when the page is discarded during a tool call', async () => {
+    const target = createMockPuppeteerTarget({
+      type: TargetType.TAB,
+      url: 'https://example.com',
+    });
+    const page = createMockMcpPage({id: 1, target});
+    const context = createMockMcpContext({selectedPage: page});
+    const response = new McpResponse(createMockServerConfig());
+    response.includeConsoleErrorsFrom(page);
+
+    target.isUnloaded.returns(true);
+    page.getConsoleDataAfter.throws(
+      new Error('McpPage (id=1) is not initialized. Call init() first.'),
+    );
+
+    const result = await response.handle(context);
+
+    sinon.assert.notCalled(page.getConsoleDataAfter);
+    assert.ok(!('consoleErrors' in result.structuredContent));
   });
 
   it('reports a same-document navigation by the attached action', async () => {
@@ -1388,6 +1501,123 @@ describe('McpResponse network pagination', () => {
           'Expected error in structuredContent',
         );
         t.assert.snapshot(stabilizeStructuredContent(structuredContent));
+      });
+    });
+  });
+
+  describe('trace custom tracks', () => {
+    async function parseSyntheticTrace(
+      includeCustomTrack: boolean,
+    ): Promise<TraceResult> {
+      const events: unknown[] = [
+        {
+          cat: 'disabled-by-default-devtools.timeline',
+          name: 'TracingStartedInBrowser',
+          ph: 'I',
+          pid: 1,
+          tid: 1,
+          ts: 1_000_000,
+          args: {
+            data: {
+              frameTreeNodeId: 1,
+              persistentIds: true,
+              frames: [
+                {
+                  frame: 'FRAME_1',
+                  name: '',
+                  processId: 2,
+                  url: 'https://example.com/',
+                  isOutermostMainFrame: true,
+                  isInPrimaryMainFrame: true,
+                },
+              ],
+            },
+          },
+        },
+        {
+          cat: '__metadata',
+          name: 'thread_name',
+          ph: 'M',
+          pid: 2,
+          tid: 2,
+          ts: 0,
+          args: {name: 'CrRendererMain'},
+        },
+        {
+          cat: 'toplevel',
+          name: 'RunTask',
+          ph: 'X',
+          pid: 2,
+          tid: 2,
+          ts: 1_000_000,
+          dur: 5_000,
+          args: {},
+        },
+      ];
+      if (includeCustomTrack) {
+        events.push({
+          cat: 'devtools.timeline',
+          name: 'TimeStamp',
+          ph: 'I',
+          pid: 2,
+          tid: 2,
+          ts: 1_001_000,
+          args: {
+            data: {
+              message: 'Render',
+              start: 1_001_000,
+              end: 1_002_000,
+              track: 'Runtime',
+              trackGroup: 'Wiz',
+              devtools: JSON.stringify({Operation: 'render'}),
+            },
+          },
+        });
+      }
+      const result = await parseRawTraceBuffer(
+        new TextEncoder().encode(JSON.stringify(events)),
+      );
+      if (!traceResultIsSuccess(result)) {
+        assert.fail(`Unexpected synthetic trace parse error: ${result.error}`);
+      }
+      return result;
+    }
+
+    it('attaches formatted custom track markdown string on success', async () => {
+      const traceWithCustomTrack = await parseSyntheticTrace(true);
+      const response = new McpResponse(createMockServerConfig());
+      response.attachTraceCustomTrack(traceWithCustomTrack, {
+        trackName: 'Runtime',
+      });
+
+      const {content, structuredContent} = await response.handle(
+        createMockMcpContext(),
+      );
+
+      const text = getTextContent(content[0]);
+      assert.ok(text.includes('# Track Group: Wiz'));
+      assert.ok(text.includes('## Track: Runtime (1 entry)'));
+      assert.ok(text.includes('Operation: "render"'));
+      assert.deepStrictEqual(structuredContent, {
+        traceCustomTrack: text,
+      });
+    });
+
+    it('attaches error string on failure', async () => {
+      const traceWithoutCustomTrack = await parseSyntheticTrace(false);
+      const response = new McpResponse(createMockServerConfig());
+      response.attachTraceCustomTrack(traceWithoutCustomTrack, {
+        trackName: 'Runtime',
+      });
+
+      const {content, structuredContent} = await response.handle(
+        createMockMcpContext(),
+      );
+
+      const expectedError = 'No custom tracks were recorded in this trace.';
+      assert.strictEqual(getTextContent(content[0]), expectedError);
+      assert.deepStrictEqual(structuredContent, {
+        error: expectedError,
       });
     });
   });

@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 /**
  * Measures the idle memory footprint of a freshly launched MCP server.
@@ -13,6 +11,8 @@
  * tree has no telemetry watchdog: it starts on the first tool call.
  */
 
+import {Client} from '@modelcontextprotocol/client';
+import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import {execFile} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -21,10 +21,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {parseArgs, promisify} from 'node:util';
 
-import {Client} from '@modelcontextprotocol/client';
-import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
-
-import {formatBytes, parseNonNegativeInteger} from './utils.ts';
+import {
+  formatBytes,
+  parseNonNegativeInteger,
+  resolveMcpServerPath,
+} from './utils.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -87,25 +88,24 @@ interface FootprintOptions {
 
 const MiB = 1024 * 1024;
 
-// Budgets sit ~11% above the Ubuntu x64 CI medians on Node 22 LTS (default:
-// 35.9 MiB, no-usage-statistics: 34.2 MiB; 46.0 / 43.5 MiB locally on Linux
-// x64 Node 24 LTS) and well below the ~93 MiB footprint when
-// third_party/browser.js loads eagerly. Raise a budget only together with a
-// change that needs the memory.
+// Budgets sit ~11% above the Ubuntu x64 CI medians on Node 22 LTS for the GN
+// build in out/Default (default: 41.7 MiB, no-usage-statistics: 37.5 MiB) and
+// well below the ~93 MiB footprint when third_party/browser.js loads eagerly.
+// Raise a budget only together with a change that needs the memory.
 const CONFIGURATIONS: FootprintConfiguration[] = [
   {
     name: 'default',
     description: 'usage statistics on (server only until the first tool call)',
     serverArgs: ['--usage-statistics'],
     usageStatistics: true,
-    maxPrivateBytes: 40 * MiB,
+    maxPrivateBytes: 46 * MiB,
   },
   {
     name: 'no-usage-statistics',
     description: 'usage statistics off (server only)',
     serverArgs: ['--no-usage-statistics'],
     usageStatistics: false,
-    maxPrivateBytes: 38 * MiB,
+    maxPrivateBytes: 42 * MiB,
   },
 ];
 
@@ -332,7 +332,7 @@ async function launchAndMeasure(
   configuration: FootprintConfiguration,
   iteration: number,
   options: FootprintOptions,
-  rootDir: string,
+  serverPath: string,
   clearcutUrl: string,
 ): Promise<TreeMeasurement> {
   const env: Record<string, string> = {};
@@ -355,7 +355,7 @@ async function launchAndMeasure(
   }
 
   const args = [
-    path.join(rootDir, 'out/Default/gen/src/bin/chrome-devtools-mcp.js'),
+    serverPath,
     '--headless',
     '--isolated',
     ...configuration.serverArgs,
@@ -396,7 +396,7 @@ async function launchAndMeasure(
 async function profileConfiguration(
   configuration: FootprintConfiguration,
   options: FootprintOptions,
-  rootDir: string,
+  serverPath: string,
   clearcutUrl: string,
 ): Promise<ConfigurationResult> {
   console.log(`\n=== Configuration: ${configuration.name} ===`);
@@ -407,7 +407,7 @@ async function profileConfiguration(
       configuration,
       iteration,
       options,
-      rootDir,
+      serverPath,
       clearcutUrl,
     );
     measurements.push(measurement);
@@ -468,6 +468,8 @@ async function main(): Promise<void> {
   const {values} = parseArgs({
     options: {
       'output-dir': {type: 'string'},
+      'out-dir': {type: 'string'},
+      'allow-debug': {type: 'boolean', default: false},
       iterations: {type: 'string'},
       'settle-ms': {type: 'string'},
       configuration: {type: 'string'},
@@ -503,6 +505,11 @@ async function main(): Promise<void> {
   }
 
   const rootDir = path.resolve(import.meta.dirname, '../..');
+  const serverPath = resolveMcpServerPath({
+    rootDir,
+    outDir: values['out-dir'],
+    allowDebug: values['allow-debug'],
+  });
   const timestamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
   const outputDir = path.resolve(
     values['output-dir'] ??
@@ -532,7 +539,7 @@ async function main(): Promise<void> {
         await profileConfiguration(
           configuration,
           options,
-          rootDir,
+          serverPath,
           clearcut.url,
         ),
       );

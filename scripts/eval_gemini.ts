@@ -1,19 +1,16 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
+import {GoogleGenAI, mcpToTool} from '@google/genai';
+import {Client} from '@modelcontextprotocol/client';
+import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 
-import {GoogleGenAI, mcpToTool} from '@google/genai';
-
-import {Client} from '@modelcontextprotocol/client';
-import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
-import {TestServer} from '../out/Default/gen/tests/server.js';
+import {TestServer} from '../../out/Default/gen/for_agents/tests/server.js';
 
 import {
   Result,
@@ -93,7 +90,7 @@ async function runSingleScenario(
     // Path to the compiled MCP server
     const serverPath = path.join(
       ROOT_DIR,
-      'out/Default/gen/src/bin/chrome-devtools-mcp.js',
+      '../out/Default/gen/for_agents/src/bin/chrome-devtools-mcp.js',
     );
     if (!fs.existsSync(serverPath)) {
       throw new Error(

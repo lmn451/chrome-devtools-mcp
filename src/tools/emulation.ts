@@ -1,9 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- *
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import {PredefinedNetworkConditions, zod} from '../third_party/index.js';
 import {
@@ -11,6 +8,7 @@ import {
   PREFERS_CONTRAST_VALUES,
   PREFERS_REDUCED_MOTION_VALUES,
 } from '../types.js';
+import {zodTransform} from '../utils/zod.js';
 
 import {ToolCategory} from './categories.js';
 import {
@@ -18,7 +16,6 @@ import {
   type PageToolFactory,
   geolocationTransform,
   viewportTransform,
-  zodTransform,
 } from './ToolDefinition.js';
 
 function headerStringTransform(

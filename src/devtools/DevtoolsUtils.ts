@@ -1,10 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-
-import {AsyncLocalStorage} from 'node:async_hooks';
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import {
   DevTools,
@@ -13,28 +9,13 @@ import {
   type Protocol,
 } from '../third_party/browser.js';
 
+import {
+  routedResourceLoader,
+  type ResourceLoader,
+} from '../utils/resourceLoader.js';
 import {McpHostBindingAdapter} from './McpHostBindingAdapter.js';
-type ResourceLoader = (url: string) => Promise<string>;
-
-const resourceLoaderStorage = new AsyncLocalStorage<ResourceLoader>();
-const routedResourceLoader: ResourceLoader = async (url: string) => {
-  const loadResource = resourceLoaderStorage.getStore();
-  if (loadResource === undefined) {
-    throw new Error(
-      'No active MCP context is available to load this resource.',
-    );
-  }
-  return await loadResource(url);
-};
 const routedHost = new McpHostBindingAdapter(routedResourceLoader);
 let routedHostInstalled = false;
-
-export async function runWithResourceLoader<T>(
-  loadResource: ResourceLoader,
-  operation: () => Promise<T>,
-): Promise<T> {
-  return await resourceLoaderStorage.run(loadResource, operation);
-}
 
 /**
  * A mock implementation of an issues manager that only implements the methods

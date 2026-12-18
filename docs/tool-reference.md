@@ -23,19 +23,24 @@
 - **[Emulation](#emulation)** (2 tools)
   - [`emulate`](#emulate)
   - [`resize_page`](#resize_page)
-- **[Performance](#performance)** (3 tools)
+- **[Performance](#performance)** (4 tools)
+  - [`performance_analyze_custom_track`](#performance_analyze_custom_track)
   - [`performance_analyze_insight`](#performance_analyze_insight)
   - [`performance_start_trace`](#performance_start_trace)
   - [`performance_stop_trace`](#performance_stop_trace)
 - **[Network](#network)** (2 tools)
   - [`get_network_request`](#get_network_request)
   - [`list_network_requests`](#list_network_requests)
-- **[Debugging](#debugging)** (10 tools)
+- **[Debugging](#debugging)** (14 tools)
   - [`evaluate_script`](#evaluate_script)
   - [`get_console_message`](#get_console_message)
   - [`get_css_styles`](#get_css_styles)
+  - [`get_devtools_comments`](#get_devtools_comments)
   - [`lighthouse_audit`](#lighthouse_audit)
   - [`list_console_messages`](#list_console_messages)
+  - [`open_devtools`](#open_devtools)
+  - [`resolve_devtools_comment`](#resolve_devtools_comment)
+  - [`reveal_in_devtools`](#reveal_in_devtools)
   - [`screencast_start`](#screencast_start)
   - [`screencast_stop`](#screencast_stop)
   - [`set_logpoints`](#set_logpoints)
@@ -316,6 +321,22 @@
 
 ## Performance
 
+### `performance_analyze_custom_track`
+
+**Description:** Analyzes a custom extensibility track (from console.timeStamp or performance.measure) in the most recently recorded performance trace, returning top entry inclusive durations and paginated individual entries. Applies only to custom tracks listed under "# Custom tracks" in the trace summary, not built-in tracks such as Main, Network, or Frames.
+
+**Parameters:**
+
+- **pageId** (number) **(required)**: Targets a specific page by ID.
+- **trackName** (string) **(required)**: Name of the custom track to inspect, as shown in the trace summary.
+- **max** (number) _(optional)_: Optional end time in absolute trace-clock microseconds from Trace bounds.
+- **min** (number) _(optional)_: Optional start time in absolute trace-clock microseconds from Trace bounds.
+- **pageIdx** (integer) _(optional)_: Zero-based page index of entries to return. Defaults to 0.
+- **pageSize** (integer) _(optional)_: Maximum number of entries to return per page (1-500). Defaults to 50.
+- **trackGroup** (string) _(optional)_: Optional track group name to disambiguate tracks with the same name.
+
+---
+
 ### `performance_analyze_insight`
 
 **Description:** Provides more detailed information on a specific Performance Insight of an insight set that was highlighted in the results of a trace recording.
@@ -437,6 +458,18 @@ Results are paginated (10 entries per page by default); use pageIdx to page thro
 
 ---
 
+### `get_devtools_comments`
+
+**Description:** Retrieve user comments from the DevTools window for the page. If no comment is pending, waits up to `timeout` ms for the user to send one, then returns. Call it again to keep waiting.
+
+**Parameters:**
+
+- **pageId** (number) **(required)**: Targets a specific page by ID.
+- **includeTransmitted** (boolean) _(optional)_: Also return open comment threads that an earlier call already returned. Threads returned again have "Previously delivered: true". Resolved threads are never returned. When such threads exist, the call returns immediately without waiting. Do not set it while polling for new comments.
+- **timeout** (integer) _(optional)_: Maximum time in milliseconds to wait for a new comment when none is pending. Defaults to 10000, maximum 30000. Set to 0 to return immediately without waiting.
+
+---
+
 ### `lighthouse_audit`
 
 **Description:** Get Lighthouse scores, failing audits, and the DOM nodes they flag for accessibility, SEO, best practices, and agentic browsing. Full reports are saved to disk. This excludes performance. For performance audits, run [`performance_start_trace`](#performance_start_trace)
@@ -466,13 +499,49 @@ Results are paginated (10 entries per page by default); use pageIdx to page thro
 
 ---
 
-### `screencast_start`
+### `open_devtools`
 
-**Description:** Starts recording a screencast (video) of the target page.
+**Description:** Open a DevTools window for the selected page.
 
 **Parameters:**
 
 - **pageId** (number) **(required)**: Targets a specific page by ID.
+
+---
+
+### `resolve_devtools_comment`
+
+**Description:** Append an agent reply to a DevTools comment thread and mark it as resolved.
+
+**Parameters:**
+
+- **pageId** (number) **(required)**: Targets a specific page by ID.
+- **threadId** (string) **(required)**: The unique identifier of the comment thread to resolve (e.g. "comment-1").
+- **replyText** (string) _(optional)_: Optional reply explanation from the AI agent to append to the resolved comment thread.
+
+---
+
+### `reveal_in_devtools`
+
+**Description:** Navigate DevTools to a specified panel and highlight a target DOM node or network request. The parameters uid and reqid are mutually exclusive.
+
+**Parameters:**
+
+- **pageId** (number) **(required)**: Targets a specific page by ID.
+- **panelName** (string) _(optional)_: The target DevTools panel (e.g. "elements", "network", "sources", "console").
+- **reqid** (number) _(optional)_: Optional network request ID to reveal in the Network panel.
+- **uid** (string) _(optional)_: Optional snapshot element UID to reveal in the Elements panel.
+
+---
+
+### `screencast_start`
+
+**Description:** Starts recording a screencast (video) of the target page, or of its browser window when browserWindow is true.
+
+**Parameters:**
+
+- **pageId** (number) **(required)**: Targets a specific page by ID.
+- **browserWindow** (boolean) _(optional)_: Set to true to record the browser window that shows the target page instead of only the page viewport, including browser UI and docked DevTools. Shows the active tab of the window. Requires Chrome 159 or later; older versions ignore this parameter and record only the page. Not supported in chrome-headless-shell or for undocked DevTools windows. Defaults to false.
 - **filePath** (string) _(optional)_: Output file path (.mp4). Uses mkdtemp to generate a unique path if not provided.
 
 ---
@@ -524,7 +593,6 @@ in the DevTools Elements panel (if any).
 
 - **pageId** (number) **(required)**: Targets a specific page by ID.
 - **filePath** (string) _(optional)_: The absolute path, or a path relative to the current working directory, to save the snapshot to instead of attaching it to the response.
-- **selector** (string) _(optional)_: Return the accessibility subtree of the first main-frame element matching a Puppeteer selector (CSS, ::-p-text, ::-p-xpath, or >>>). Omit for the whole page. Returns an error if the element or its accessibility content is missing.
 - **verbose** (boolean) _(optional)_: Whether to include all possible information available in the full a11y tree. Default is false.
 
 ---

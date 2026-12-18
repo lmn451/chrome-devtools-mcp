@@ -43,6 +43,29 @@ Omit `--isolated` or provide `--user-data-dir=...` when the shared service
 should reuse a persistent profile. Only one Chrome instance can use a profile
 at a time.
 
+**Keep a site login when switching to headless Chrome:**
+
+Use the fork's executable for both commands. First, run the server with a
+separate profile for trusted agents:
+
+```bash
+chrome-devtools-mcp --http-port=9333 --headless=false --user-data-dir="$HOME/.chrome-agents"
+```
+
+Open the site through an MCP client. Sign in manually and select the site's
+option to stay signed in, if available. Stop the server normally and wait for
+Chrome to exit. Then start the server with the same profile:
+
+```bash
+chrome-devtools-mcp --http-port=9333 --headless=true --user-data-dir="$HOME/.chrome-agents"
+```
+
+Do not use `--isolated` or your personal Chrome profile. All clients on this
+server can use the signed-in account. Keep the server running between client
+connections to preserve the live browser session. Persistent cookies can
+survive a restart, but session-only cookies can disappear and the site can
+require a new login. Give each agent a separate tab and use its `pageId`.
+
 **Attach to an existing Chrome remote-debugging endpoint:**
 
 Start Chrome with a dedicated profile and remote-debugging port, then point

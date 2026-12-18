@@ -1,15 +1,14 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import assert from 'node:assert';
 import path from 'node:path';
 import {describe, it} from 'node:test';
-
 import sinon from 'sinon';
 
+import type {Dialog} from '../../src/third_party/browser.js';
+import {zod} from '../../src/third_party/index.js';
 import {
   listPages,
   newPage,
@@ -20,9 +19,7 @@ import {
   handleDialog,
   getTabId,
 } from '../../src/tools/pages.js';
-import type {Dialog} from '../../src/third_party/browser.js';
 import {startTrace} from '../../src/tools/performance.js';
-import {zod} from '../../src/third_party/index.js';
 import {
   PERFORMANCE_TRACE_OWNED_BY_ANOTHER_SESSION_MESSAGE,
   releasePerformanceTrace,
@@ -943,6 +940,28 @@ describe('pages', () => {
     });
   });
   describe('select_page', () => {
+    for (const backgroundNewPages of [true, false]) {
+      it(`respects shared browser focus policy with backgroundNewPages=${backgroundNewPages}`, async () => {
+        const {page, context, response, args} = createHandlerMocks({
+          httpPort: 9333,
+          backgroundNewPages,
+        });
+        context.getPageById.withArgs(1).returns(page);
+        const tool = selectPage(args);
+        assert.strictEqual('bringToFront' in tool.schema, !backgroundNewPages);
+        await tool.handler(
+          {params: {pageId: 1, bringToFront: true}},
+          response,
+          context,
+        );
+        sinon.assert.calledOnceWithExactly(context.selectPage, page);
+        sinon.assert.callCount(
+          page.pptrPage.bringToFront,
+          backgroundNewPages ? 0 : 1,
+        );
+      });
+    }
+
     it('sets the selected page and response flags', async () => {
       const {page, context, response, args} = createHandlerMocks();
       context.getPageById.withArgs(1).returns(page);

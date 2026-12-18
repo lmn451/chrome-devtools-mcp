@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import type {ParsedArguments} from '../config/mcp-options.js';
 import type {CdpPage} from '../third_party/browser.js';
@@ -60,10 +58,14 @@ export const selectPage: ToolFactory = defineTool((args: ParsedArguments) => ({
       .describe(
         `The ID of the page to select. Call ${listPages(args).name} to get available pages.`,
       ),
-    bringToFront: zod
-      .boolean()
-      .optional()
-      .describe('Whether to focus the page and bring it to the top.'),
+    ...(args.httpPort !== undefined && args.backgroundNewPages
+      ? {}
+      : {
+          bringToFront: zod
+            .boolean()
+            .optional()
+            .describe('Whether to focus the page and bring it to the top.'),
+        }),
   },
   blockedByDialog: false,
   concurrency: 'exclusive',
@@ -75,7 +77,10 @@ export const selectPage: ToolFactory = defineTool((args: ParsedArguments) => ({
     response.setIncludePages(true);
     response.setListThirdPartyDeveloperTools();
     response.setListWebMcpTools();
-    if (request.params.bringToFront) {
+    if (
+      (args.httpPort === undefined || !args.backgroundNewPages) &&
+      request.params.bringToFront
+    ) {
       await page.pptrPage.bringToFront();
     }
   },

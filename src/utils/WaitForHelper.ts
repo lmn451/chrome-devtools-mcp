@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import type {
   Target,
@@ -13,7 +11,9 @@ import type {
   Frame,
 } from '../third_party/browser.js';
 import type {PredefinedNetworkConditions} from '../third_party/index.js';
+
 import {logger} from './logger.js';
+import {normalizePageTarget} from './target.js';
 
 export type DialogAction = 'accept' | 'dismiss' | string;
 
@@ -171,7 +171,7 @@ export class WaitForHelper {
 
     const popupHandler = (page: Page | null): void => {
       if (page) {
-        this.#openedPages.add(page.target());
+        this.#openedPages.add(normalizePageTarget(page.target()));
       }
     };
     this.#publicPage.on('popup', popupHandler);

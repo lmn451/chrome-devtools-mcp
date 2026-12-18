@@ -1,24 +1,21 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
-import type {ReadonlyServerConfig} from './config/ServerConfig.js';
-import {DevToolsCommentBridge} from './devtools/DevToolsCommentBridge.js';
-import {
-  createTargetUniverse,
-  type TargetUniverse,
-} from './devtools/DevtoolsUtils.js';
 import {
   ConsoleCollector,
   NetworkCollector,
   type ListenerMap,
   type UncaughtError,
 } from './collectors/PageCollector.js';
+import type {ReadonlyServerConfig} from './config/ServerConfig.js';
+import {DevToolsCommentBridge} from './devtools/DevToolsCommentBridge.js';
+import {
+  createTargetUniverse,
+  type TargetUniverse,
+} from './devtools/DevtoolsUtils.js';
+import type {ElementCssStyles} from './formatters/CssFormatter.js';
 import {LogpointManager} from './LogpointManager.js';
-import type {Logpoint, LogpointOptions} from './utils/logpoint.js';
-import {TextSnapshot} from './TextSnapshot.js';
 import {
   type NetworkOverrideManager,
   acquireNetworkOverrideManager,
@@ -28,14 +25,7 @@ import {
   type NetworkMockFilter,
   type NetworkMockInput,
 } from './NetworkOverrideManager.js';
-import {
-  type Flags,
-  type JSONSchema7Definition,
-  lighthouseNavigation,
-  lighthouseSnapshot,
-  PredefinedNetworkConditions,
-  type RunnerResult,
-} from './third_party/index.js';
+import {TextSnapshot} from './TextSnapshot.js';
 import {
   type Locator,
   type Dialog,
@@ -50,11 +40,18 @@ import {
   type HTTPRequest,
   DevTools,
 } from './third_party/browser.js';
+import {
+  type Flags,
+  type JSONSchema7Definition,
+  lighthouseNavigation,
+  lighthouseSnapshot,
+  PredefinedNetworkConditions,
+  type RunnerResult,
+} from './third_party/index.js';
 import type {ToolGroups} from './tools/thirdPartyDeveloper.js';
 import type {
   ContextPage,
   DevToolsData,
-  ElementCssStyles,
   Response,
   ScreenRecorderData,
   WebAuthnAuthenticatorConfig,
@@ -78,6 +75,7 @@ import {
   withPerformanceTracePageLock,
 } from './utils/PerformanceTraceRegistry.js';
 import {logger} from './utils/logger.js';
+import type {Logpoint, LogpointOptions} from './utils/logpoint.js';
 import {
   getNetworkMultiplierFromString,
   WaitForHelper,
@@ -212,6 +210,7 @@ export class McpPage implements ContextPage {
   #disposed = false;
   #closed = false;
   #disposePromise?: Promise<void>;
+  #pageClosed = false;
 
   // Snapshot
   textSnapshot: TextSnapshot | null = null;
@@ -233,6 +232,7 @@ export class McpPage implements ContextPage {
   // Dialog
   #dialog?: Dialog;
   #dialogHandler: (dialog: Dialog) => void;
+  #pageCloseHandler: () => void;
 
   // Screencast
   #screenRecorder: ScreenRecorderData | null = null;
@@ -270,6 +270,15 @@ export class McpPage implements ContextPage {
     this.isolatedContextName = options.isolatedContextName;
     this.#dialogHandler = (dialog: Dialog): void => {
       this.#dialog = dialog;
+    };
+    this.#pageCloseHandler = (): void => {
+      if (this.#closed || this.#disposed) {
+        return;
+      }
+      if (this.target.type() === 'tab') {
+        this.#pageClosed = !this.target.isUnloaded();
+        this.#resetPageState();
+      }
     };
   }
 
@@ -312,7 +321,7 @@ export class McpPage implements ContextPage {
   }
 
   url(): string {
-    return this.#pptrPage?.url() ?? this.target.url();
+    return this.#pptrPage?.url() || this.target.url();
   }
 
   get targetId(): string {
@@ -337,8 +346,21 @@ export class McpPage implements ContextPage {
     return isPlaceholderTitle(info.title, info.url) ? '' : info.title;
   }
 
+  isUnloaded(): boolean {
+    if (this.#closed || this.#disposed || this.#pptrPage) {
+      return false;
+    }
+    return this.target.isUnloaded();
+  }
+
   isClosed(): boolean {
-    if (this.#disposed || this.#closed) {
+    if (this.#closed || this.#disposed) {
+      return true;
+    }
+    if (this.target.isUnloaded()) {
+      return false;
+    }
+    if (this.#pageClosed) {
       return true;
     }
     if (this.#pptrPage) {
@@ -349,18 +371,18 @@ export class McpPage implements ContextPage {
 
   async close(): Promise<void> {
     this.#closed = true;
-    const page =
-      this.#pptrPage ??
-      (await this.target.page()) ??
-      (await this.target.asPage());
     await this.disposeAsync();
-    await page?.close({runBeforeUnload: false});
+    await this.target.close();
   }
 
   async init(options?: {emulateFocus?: boolean}): Promise<void> {
     if (this.#disposed) {
       throw new Error(`McpPage (id=${this.id}) has already been disposed.`);
     }
+    if (this.#pageClosed && !this.target.isUnloaded()) {
+      throw new Error(`McpPage (id=${this.id}) is closed.`);
+    }
+    this.#pageClosed = false;
     if (!this.#initPromise) {
       this.#initPromise = this.#doInit().catch(err => {
         this.#initPromise = undefined;
@@ -372,6 +394,7 @@ export class McpPage implements ContextPage {
     if (
       options?.emulateFocus !== false &&
       !this.#disposed &&
+      this.#pptrPage &&
       !this.#focusEmulationRequested
     ) {
       // Prevent duplicate requests while pending and after success.
@@ -382,7 +405,9 @@ export class McpPage implements ContextPage {
 
   async #doInit(): Promise<void> {
     if (!this.#pptrPage) {
-      const page = (await this.target.page()) ?? (await this.target.asPage());
+      const page = this.target.isUnloaded()
+        ? await this.target.load()
+        : ((await this.target.page()) ?? (await this.target.asPage()));
       if (!page) {
         throw new Error(
           `Failed to initialize Puppeteer Page for target ${this.target.url()}`,
@@ -403,6 +428,7 @@ export class McpPage implements ContextPage {
       }
       this.#networkOverrideManager = networkOverrideManager;
       page.on('dialog', this.#dialogHandler);
+      page.on('close', this.#pageCloseHandler);
       this.#networkCollector = new NetworkCollector(page, {
         maxNavigationSaved: this.#config.resolved.maxNavigationSaved,
       });
@@ -428,6 +454,8 @@ export class McpPage implements ContextPage {
     await this.#initDevToolsUniverseNoThrow();
     if (this.#disposed) {
       this.dispose();
+    } else if (!this.#pptrPage) {
+      await this.#cleanupPageResources(false);
     }
   }
 
@@ -993,9 +1021,16 @@ export class McpPage implements ContextPage {
     // Mark and detach synchronously before the first await so no more events
     // are accepted while asynchronous trace/recorder/session cleanup is in flight.
     this.#disposed = true;
+    this.#disposePromise = this.#cleanupPageResources();
+    return await this.#disposePromise;
+  }
+
+  async #cleanupPageResources(waitForInitialization = true): Promise<void> {
     this.#isRunningPerformanceTrace = false;
+    this.#dialog = undefined;
     this.disposeCommentBridge();
     this.#pptrPage?.off('dialog', this.#dialogHandler);
+    this.#pptrPage?.off('close', this.#pageCloseHandler);
     this.#networkCollector?.dispose();
     this.#consoleCollector?.dispose();
     this.#logpointManager?.dispose();
@@ -1004,9 +1039,10 @@ export class McpPage implements ContextPage {
     const pptrPage = this.#pptrPage;
     const recorder = this.#screenRecorder?.recorder;
     this.#screenRecorder = null;
-    const initPromise = this.#initPromise;
+    const initPromise = waitForInitialization ? this.#initPromise : undefined;
     const devtoolsUniverse = this.#devtoolsUniverse;
     this.#devtoolsUniverse = undefined;
+    this.#webAuthnEnabled = false;
     this.#webAuthnAuthenticator = undefined;
     devtoolsUniverse?.universe.dispose();
 
@@ -1020,61 +1056,80 @@ export class McpPage implements ContextPage {
       }
     };
 
-    this.#disposePromise = (async (): Promise<void> => {
-      if (pptrPage) {
-        await withPerformanceTracePageLock(pptrPage, async () => {
-          if (ownsPerformanceTrace(pptrPage, this)) {
-            try {
-              await stopOwnedPerformanceTrace(pptrPage, this, () =>
-                pptrPage.tracing.stop(),
-              );
-            } catch (e) {
-              logger?.('Failed to stop performance trace on page dispose', e);
-            }
-          }
-          releasePerformanceTrace(pptrPage, this);
-          await waitForInit();
-
-          if (this.#networkOverrideManager) {
-            this.#networkOverrideManager = undefined;
-            const deferDeactivation = isPerformanceTraceOwnedByAnotherSession(
-              pptrPage,
-              this,
+    const networkOverrideManager = this.#networkOverrideManager;
+    this.#networkOverrideManager = undefined;
+    if (pptrPage) {
+      await withPerformanceTracePageLock(pptrPage, async () => {
+        if (ownsPerformanceTrace(pptrPage, this)) {
+          try {
+            await stopOwnedPerformanceTrace(pptrPage, this, () =>
+              pptrPage.tracing.stop(),
             );
-            try {
-              await releaseNetworkOverrideManager(pptrPage, this, {
-                deferDeactivation,
-              });
-            } catch (e) {
-              logger?.('Failed to release network mocks on page dispose', e);
-            }
+          } catch (e) {
+            logger?.('Failed to stop performance trace on page dispose', e);
           }
-
-          if (!isPerformanceTraceOwnedByAnotherSession(pptrPage, this)) {
-            try {
-              await reconcileNetworkOverrideManager(pptrPage);
-            } catch (e) {
-              logger?.('Failed to reconcile network mocks on page dispose', e);
-            }
-          }
-        });
-      } else if (initPromise) {
-        await waitForInit();
-      }
-      if (recorder) {
-        try {
-          await recorder.stop();
-        } catch (e) {
-          logger?.('Failed to stop screencast recording on dispose', e);
         }
-      }
+        releasePerformanceTrace(pptrPage, this);
+        await waitForInit();
+
+        if (networkOverrideManager) {
+          const deferDeactivation = isPerformanceTraceOwnedByAnotherSession(
+            pptrPage,
+            this,
+          );
+          try {
+            await releaseNetworkOverrideManager(pptrPage, this, {
+              deferDeactivation,
+            });
+          } catch (e) {
+            logger?.('Failed to release network mocks on page dispose', e);
+          }
+        }
+
+        if (!isPerformanceTraceOwnedByAnotherSession(pptrPage, this)) {
+          try {
+            await reconcileNetworkOverrideManager(pptrPage);
+          } catch (e) {
+            logger?.('Failed to reconcile network mocks on page dispose', e);
+          }
+        }
+      });
+    } else if (initPromise) {
+      await waitForInit();
+    }
+    if (recorder) {
       try {
-        await devtoolsUniverse?.session.detach();
+        await recorder.stop();
       } catch (e) {
-        logger?.('Failed to detach DevTools session', e);
+        logger?.('Failed to stop screencast recording on dispose', e);
       }
-    })();
-    return await this.#disposePromise;
+    }
+    try {
+      await devtoolsUniverse?.session.detach();
+    } catch (e) {
+      logger?.('Failed to detach DevTools session', e);
+    }
+  }
+
+  #resetPageState(): void {
+    void this.#cleanupPageResources().catch(e =>
+      logger?.('Failed to reset page', e),
+    );
+    this.#pptrPage = undefined;
+    this.#initPromise = undefined;
+    this.#focusEmulationRequested = false;
+    this.#networkOverrideManager = undefined;
+    this.#networkCollector = undefined;
+    this.#consoleCollector = undefined;
+    this.textSnapshot = null;
+    this.uniqueBackendNodeIdToMcpId.clear();
+    for (const handle of this.extraHandles) {
+      void handle.dispose().catch(() => {
+        // Already disposed with the page.
+      });
+    }
+    this.extraHandles = [];
+    this.emulationSettings = {};
   }
 
   async mockNetwork(input: NetworkMockInput): Promise<NetworkOverride> {
@@ -1118,13 +1173,16 @@ export class McpPage implements ContextPage {
     toolName: string,
     params: Record<string, unknown>,
     response: Response,
+    options?: {signal?: AbortSignal},
   ): Promise<void> {
     const webmcpTool = this.pptrPage.webmcp
       .tools()
       .find(t => t.name === toolName && isDebuggingWebMcpTool(t));
     if (webmcpTool) {
-      const {status, output, errorText, exception} =
-        await webmcpTool.execute(params);
+      const {status, output, errorText, exception} = await webmcpTool.execute(
+        params,
+        {signal: options?.signal},
+      );
       if (status !== 'Completed') {
         const error = exception?.description ?? exception?.value ?? errorText;
         throw new Error(
@@ -1414,11 +1472,9 @@ export class McpPage implements ContextPage {
   async resolveUidToBackendNodeId(
     uid: string,
   ): Promise<{backendNodeId: number; targetId?: string} | undefined> {
-    const target = this.target;
+    const target = this.#pptrPage?.target();
     const targetId =
-      Boolean(target) &&
-      '_targetId' in target &&
-      typeof target._targetId === 'string'
+      target && '_targetId' in target && typeof target._targetId === 'string'
         ? target._targetId
         : undefined;
     const node = this.getAXNodeByUid(uid);

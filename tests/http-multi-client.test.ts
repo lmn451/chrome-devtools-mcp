@@ -18,12 +18,11 @@ import {
 } from '@modelcontextprotocol/client';
 import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import type {Root} from '../src/third_party/index.js';
-import {executablePath} from 'puppeteer';
 
 import {ConfigParser} from '../src/config/ConfigParser.js';
 import {startMcpHttpServer} from '../src/http-server.js';
 import {VERSION} from '../src/version.js';
-import {createTempDir} from './utils.js';
+import {createTempDir, getExecutablePath} from './utils.js';
 
 interface HttpClient {
   client: Client;
@@ -183,7 +182,7 @@ async function connectProxyClient(url: URL): Promise<ProxyClient> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [
-      path.resolve('build/src/bin/chrome-devtools-mcp.js'),
+      path.resolve(import.meta.dirname, '../src/bin/chrome-devtools-mcp.js'),
       '--isolated',
       '--headless',
       '--chrome-arg=--password-store=basic',
@@ -274,7 +273,7 @@ describe('shared-browser HTTP MCP service', () => {
           '--headless',
           '--isolated',
           '--executable-path',
-          await executablePath(),
+          await getExecutablePath(),
           '--no-usage-statistics',
         ],
         {},

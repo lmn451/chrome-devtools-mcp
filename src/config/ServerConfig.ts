@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import {isDeepStrictEqual} from 'node:util';
 
@@ -180,6 +178,13 @@ export class ServerConfig implements ReadonlyServerConfig {
       ...parseDefaultArgs(baseOptions),
       ...filterExplicitArgs(explicitArgs, baseOptions),
     };
+
+    if (
+      resolvedArgs.httpPort !== undefined &&
+      explicitArgs.backgroundNewPages === undefined
+    ) {
+      resolvedArgs.backgroundNewPages = true;
+    }
 
     // `channel` only applies when Chrome is launched by channel. Leaving it
     // unset otherwise keeps it out of telemetry (computeFlagUsage).

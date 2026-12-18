@@ -1,6 +1,6 @@
 {
   "name": "chrome-devtools-mcp",
-  "version": "1.15.0",
+  "version": "1.17.0",
   "description": "Reliable automation, in-depth debugging, and performance analysis in Chrome using Chrome DevTools and Puppeteer",
   "author": {
     "name": "Google Chrome",
@@ -8,7 +8,7 @@
   },
   "homepage": "https://developer.chrome.com/docs/devtools/agents",
   "repository": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
-  "license": "Apache-2.0",
+  "license": "BSD-3-Clause",
   "keywords": [
     "browser",
     "chrome",
@@ -21,7 +21,7 @@
     "chrome-devtools": {
       "command": "npx",
       "args": [
-        "chrome-devtools-mcp@1.15.0"
+        "chrome-devtools-mcp@1.17.0"
       ]
     }
   },

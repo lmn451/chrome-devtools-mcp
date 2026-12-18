@@ -1,30 +1,29 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 import fs from 'node:fs';
-import prettier from 'prettier';
-
 import type {Options as YargsOptions} from 'yargs';
 
 import {
-  mcpOptions,
-  type ParsedArguments,
-} from '../out/Default/gen/src/config/mcp-options.js';
-import {
   isCategoryOffByDefault,
   categoryToFlagName,
-} from '../out/Default/gen/src/config/category-options.js';
-import {zod} from '../out/Default/gen/src/third_party/index.js';
-import {ToolCategory, labels} from '../out/Default/gen/src/tools/categories.js';
-import {isSlimTool} from '../out/Default/gen/src/tools/ToolDefinition.js';
-import type {AnyToolDefinition} from '../src/tools/ToolDefinition.js';
+} from '../../out/Default/gen/for_agents/src/config/category-options.js';
+import {
+  mcpOptions,
+  type ParsedArguments,
+} from '../../out/Default/gen/for_agents/src/config/mcp-options.js';
+import {zod} from '../../out/Default/gen/for_agents/src/third_party/index.js';
+import {
+  ToolCategory,
+  labels,
+} from '../../out/Default/gen/for_agents/src/tools/categories.js';
+import {isSlimTool} from '../../out/Default/gen/for_agents/src/tools/ToolDefinition.js';
 import {
   createTools,
   requiresHiddenFlag,
-} from '../out/Default/gen/src/tools/tools.js';
+} from '../../out/Default/gen/for_agents/src/tools/tools.js';
+import type {AnyToolDefinition} from '../src/tools/ToolDefinition.js';
 
 const OUTPUT_PATH = './docs/tool-reference.md';
 const SLIM_OUTPUT_PATH = './docs/slim-tool-reference.md';
@@ -329,12 +328,8 @@ async function generateReference(
     }
   }
 
-  const prettierOptions = (await prettier.resolveConfig(outputPath)) ?? {};
-  const formattedMarkdown = await prettier.format(markdown.trim() + '\n', {
-    ...prettierOptions,
-    filepath: outputPath,
-  });
-  fs.writeFileSync(outputPath, formattedMarkdown);
+  // Write the documentation to file
+  fs.writeFileSync(outputPath, markdown.trim() + '\n');
 
   console.log(
     `Generated documentation for ${toolsWithAnnotations.length} tools in ${outputPath}`,
