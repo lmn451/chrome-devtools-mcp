@@ -22,16 +22,20 @@ This fork follows [upstream Chrome DevTools MCP](https://github.com/ChromeDevToo
 
 See the [HTTP configuration guide](./docs/configuration.md#shared-http-server-and-stdio-proxy) for options and the [advanced shared-server guide](./docs/advanced-usage.md#shared-server-for-multiple-mcp-clients) for setup and session details.
 
+**[Recipe: share your running Chrome with AXI agents](./docs/advanced-usage.md#share-your-running-chrome-with-axi-agents)** — keep your login and give each agent a background tab.
+
 The `chrome-devtools-mcp@latest` examples elsewhere in this README install the
 upstream npm package, not this GitHub fork. To try the fork-specific features,
 build this repository:
 
 ```bash
 git clone https://github.com/lmn451/chrome-devtools-mcp.git
-cd chrome-devtools-mcp
-npm ci
-npm run build
-node build/src/bin/chrome-devtools-mcp.js --http-port=9333 --headless=true --isolated=true
+node chrome-devtools-mcp/scripts/setup-devtools-frontend.ts --use-mirror
+cd devtools-frontend/for_agents
+export MCP_BIN="$PWD/../out/Default/gen/for_agents/src/bin/chrome-devtools-mcp.js"
+hook_url=$(node -p "require('node:url').pathToFileURL(require('node:path').resolve('../scripts/node_modules_hook.mjs')).href")
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import $hook_url"
+node "$MCP_BIN" --help
 ```
 
 Chrome DevTools for agents (`chrome-devtools-mcp`) lets your coding agent (such as Antigravity, Claude, Cursor or Copilot)

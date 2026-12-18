@@ -195,30 +195,57 @@ service owns the browser, while each named AXI bridge receives its own remote
 MCP session and context (selected page, roots, isolated contexts, and tool
 state).
 
-**Recommended: direct Streamable HTTP (URL only)**
+#### Share your running Chrome with AXI agents
 
-Set `CHROME_DEVTOOLS_AXI_MCP_SERVER_URL` and leave
-`CHROME_DEVTOOLS_AXI_MCP_PATH` unset or blank:
+Use one visible Chrome window, one profile, and one server from
+[this fork](../README.md). The official `chrome-devtools-axi@latest` supports
+this setup (verified with 0.1.46). You do not need a separate AXI build.
 
-```bash
-# In another terminal, start one shared service (choose any startup mode above).
-npx -y chrome-devtools-mcp@latest \
-  --http-port=9333 \
-  --headless=true \
-  --isolated=true
+> [!WARNING]
+> Only connect trusted agents. They can inspect, change, or close your tabs,
+> including production pages. Session names do not restrict access. Cookies
+> follow their domain rules: a login on production may not apply to staging,
+> and signing out on one site can affect others that share its login.
 
-# In each AXI shell, use the shared endpoint. No local MCP build is required.
-export CHROME_DEVTOOLS_AXI_MCP_SERVER_URL="http://127.0.0.1:9333/mcp"
-unset CHROME_DEVTOOLS_AXI_MCP_PATH
+1. In Chrome 144 or later, enable remote debugging at
+   `chrome://inspect/#remote-debugging`. Check that the default profile is the
+   one you want to share. Approve the connection when Chrome asks.
+2. In the build shell from the README, start the server once and leave it running:
 
-CHROME_DEVTOOLS_AXI_SESSION=agent-a npx -y chrome-devtools-axi pages
-CHROME_DEVTOOLS_AXI_SESSION=agent-b npx -y chrome-devtools-axi pages
-```
+   ```bash
+   node "$MCP_BIN" --http-port=9333 --autoConnect
+   ```
 
-With no nonblank `CHROME_DEVTOOLS_AXI_MCP_PATH`, each AXI bridge constructs its
-own Streamable HTTP transport to the shared URL. This arrangement runs exactly
-one MCP process: the shared HTTP service. The bridges still have separate MCP
-sessions and contexts even though they share the browser and its pages.
+3. In **each agent's shell**, set the shared endpoint and a distinct session name.
+   Use `staging` for the first agent and `dev` for the second. If a bridge with
+   that name is already running, stop it with `npx -y chrome-devtools-axi@latest stop`
+   after setting the name so it picks up the new configuration on restart.
+
+   ```bash
+   export CHROME_DEVTOOLS_AXI_MCP_SERVER_URL=http://127.0.0.1:9333/mcp
+   unset CHROME_DEVTOOLS_AXI_MCP_PATH
+   export CHROME_DEVTOOLS_AXI_SESSION=staging  # Use dev in the second shell.
+   ```
+
+4. Give each agent its own tab. Replace the example URLs with your sites:
+
+   ```bash
+   # First shell (staging)
+   npx -y chrome-devtools-axi@latest newpage https://staging.example.com
+   # Second shell (dev)
+   npx -y chrome-devtools-axi@latest newpage https://dev.example.com
+   ```
+
+Run `npx -y chrome-devtools-axi@latest pages` in each shell. Both agents can see
+all tabs, but each should have its own tab selected. Check the account and
+environment before making changes. The shared server opens tabs in the
+background by default and prevents `select_page` from bringing them forward.
+This does not prevent an agent from acting on another tab. Do not use
+`--context` if you want to share cookies.
+
+To disconnect, run `npx -y chrome-devtools-axi@latest stop` in each agent shell,
+then press Ctrl+C in the server terminal. Chrome stays open. Disable remote
+debugging when you no longer need it.
 
 **Compatibility and local testing: stdio proxy (URL + MCP_PATH)**
 
@@ -226,11 +253,8 @@ Set both variables only when you intentionally need the verified stdio proxy
 path, such as testing a local MCP build:
 
 ```bash
-# Run this in the MCP checkout only when using an unreleased local executable.
-cd /path/to/chrome-devtools-mcp
-npm run build
-
-export CHROME_DEVTOOLS_AXI_MCP_PATH="/path/to/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js"
+# In a shell with the fork build and MCP_BIN configured as in the README:
+export CHROME_DEVTOOLS_AXI_MCP_PATH="$MCP_BIN"
 export CHROME_DEVTOOLS_AXI_MCP_SERVER_URL="http://127.0.0.1:9333/mcp"
 
 CHROME_DEVTOOLS_AXI_SESSION=agent-a npx -y chrome-devtools-axi pages
