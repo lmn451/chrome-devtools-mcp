@@ -1,0 +1,1 @@
+spruce setup of chrome-devtools-mcp
